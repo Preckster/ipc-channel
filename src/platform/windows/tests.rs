@@ -1,481 +1,408 @@
-use crate::platform::windows::{channel, OutOfBandMessage};
-use crate::platform::OsIpcSharedMemory;
-use windows::core::{HRESULT, PCSTR};
+// Copyright (c) Preck.Dev
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+
+//! Tests of how handles travel on Windows (the module `broker`). They take the place of
+//! ipc-channel's tests of `recover_handles`, which opened the other process; nothing does that
+//! any more.
+
+use std::mem;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::process::Child;
+use std::slice;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
 use windows::Win32::Foundation::{
-    CloseHandle, CompareObjectHandles, ERROR_INVALID_HANDLE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, CompareObjectHandles, ERROR_INVALID_HANDLE, ERROR_NOT_FOUND, HANDLE,
 };
-use windows::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE};
-use windows::Win32::System::Threading::CreateEventA;
+use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess};
 
-#[test]
-fn test_recover_handles_empty() {
-    let target_process_id = std::process::id();
-    let mut oob = OutOfBandMessage::new(target_process_id);
-    assert!(oob.recover_handles().is_ok());
+use super::broker::testing::{duplicate_child_end, Client};
+use super::broker::{self, ChildLink, Ticket, Transfer};
+use super::{
+    channel, write_buf, AtomicMode, MessageHeader, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
+    OsIpcSender, OutOfBandMessage, WinHandle,
+};
+use crate::ipc::{self, IpcMessage, IpcSender};
+use crate::platform::OsIpcSharedMemory;
+use crate::test::{get_channel_name_arg, spawn_server, spawn_server_inheriting};
+
+/// How long a test waits for the other process before it gives up. A test that waited for ever
+/// would hold up the whole run.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// An object to have a handle to. Any kind will do: the table does not look at it.
+fn new_event() -> WinHandle {
+    WinHandle::new(unsafe { CreateEventA(None, false, false, None) }.expect("an event"))
+}
+
+fn number_of(handle: &WinHandle) -> u64 {
+    handle.as_raw().0 as usize as u64
+}
+
+fn same_object(number: u64, handle: &WinHandle) -> bool {
+    unsafe { CompareObjectHandles(HANDLE(number as usize as _), handle.as_raw()) }.as_bool()
+}
+
+fn close(number: u64) {
+    unsafe { CloseHandle(HANDLE(number as usize as _)) }.expect("the handle can be closed");
+}
+
+/// A link whose "child" is this process itself, and a client for the child's end. The first
+/// process's side does what it does for a real child: it copies handles out of and into the
+/// process whose handle it was given.
+fn link_to_this_process() -> Client {
+    let link = ChildLink::new().expect("a control pipe");
+    let client = Client::new(duplicate_child_end(&link));
+    // `GetCurrentProcess` gives the number that means "this process"; `serve` makes a real
+    // handle from it.
+    let this_process = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().0) };
+    link.serve(this_process).expect("the link is served");
+    client
 }
 
 #[test]
-fn test_recover_handles_duplicates_channel_handles() {
-    let mut handles = Vec::new();
+fn a_ticket_gives_the_handle_back_once() {
+    let events = [new_event(), new_event(), new_event()];
+    let numbers: Vec<u64> = events.iter().map(number_of).collect();
 
-    // Create some dummy event handles
-    for _ in 0..3 {
-        let event =
-            unsafe { CreateEventA(None, false, false, None) }.expect("Failed to create event");
-        handles.push(event.0 as isize);
+    let tickets = broker::deposit(events.into_iter().map(Transfer::Move).collect()).unwrap();
+    assert_eq!(tickets.len(), 3);
+    assert!(tickets[0] != tickets[1] && tickets[1] != tickets[2] && tickets[0] != tickets[2]);
+
+    // In the first process a handle that moves is not copied: it is the same handle.
+    let handles = broker::redeem(&tickets).unwrap();
+    let redeemed: Vec<u64> = handles.iter().map(number_of).collect();
+    assert_eq!(redeemed, numbers);
+
+    let again = broker::redeem(&tickets).unwrap_err();
+    assert_eq!(again.code(), ERROR_NOT_FOUND.to_hresult());
+}
+
+#[test]
+fn a_copy_leaves_the_sender_its_handle() {
+    let event = new_event();
+    let tickets = broker::deposit(vec![Transfer::Copy(&event)]).unwrap();
+    let handles = broker::redeem(&tickets).unwrap();
+    assert_ne!(number_of(&handles[0]), number_of(&event));
+    assert!(handles[0] == event, "both are handles to the same object");
+    // Dropping both closes two handles; a handle that was closed twice would fail the drop.
+}
+
+#[test]
+fn a_ticket_that_was_never_given_out_fails_the_redemption() {
+    let tickets = broker::deposit(vec![
+        Transfer::Move(new_event()),
+        Transfer::Move(new_event()),
+    ])
+    .unwrap();
+    let unknown: Ticket = [0xA5; 16];
+
+    let error = broker::redeem(&[tickets[0], unknown, tickets[1]]).unwrap_err();
+    assert_eq!(error.code(), ERROR_NOT_FOUND.to_hresult());
+
+    // The handle before the unknown ticket was taken out and closed; the one after it is
+    // still there.
+    assert!(broker::redeem(&tickets[..1]).is_err());
+    assert_eq!(broker::redeem(&tickets[1..]).unwrap().len(), 1);
+}
+
+#[test]
+fn an_invalid_handle_travels_as_one() {
+    let tickets = broker::deposit(vec![Transfer::Move(WinHandle::invalid())]).unwrap();
+    let handles = broker::redeem(&tickets).unwrap();
+    assert!(!handles[0].is_valid());
+}
+
+#[test]
+fn a_child_deposits_and_the_first_process_redeems() {
+    let mut child = link_to_this_process();
+    let event = new_event();
+
+    let tickets = child.deposit(&[number_of(&event)]).unwrap();
+    // The first process copied the handle out of the child, which still has its own.
+    let handles = broker::redeem(&tickets).unwrap();
+    assert_ne!(number_of(&handles[0]), number_of(&event));
+    assert!(handles[0] == event);
+}
+
+#[test]
+fn the_first_process_deposits_and_a_child_redeems() {
+    let mut child = link_to_this_process();
+    let event = new_event();
+
+    let tickets = broker::deposit(vec![Transfer::Copy(&event)]).unwrap();
+    let numbers = child.redeem(&tickets).unwrap();
+    assert!(same_object(numbers[0], &event));
+    close(numbers[0]);
+
+    // Once only, here too.
+    assert!(child.redeem(&tickets).is_err());
+}
+
+#[test]
+fn one_child_deposits_and_another_redeems() {
+    let mut sender = link_to_this_process();
+    let mut receiver = link_to_this_process();
+    let event = new_event();
+
+    let tickets = sender.deposit(&[number_of(&event)]).unwrap();
+    let numbers = receiver.redeem(&tickets).unwrap();
+    assert!(same_object(numbers[0], &event));
+    close(numbers[0]);
+}
+
+#[test]
+fn an_invalid_handle_travels_as_one_through_a_child() {
+    let mut child = link_to_this_process();
+    let tickets = child.deposit(&[u64::MAX]).unwrap();
+    assert_eq!(child.redeem(&tickets).unwrap(), [u64::MAX]);
+}
+
+#[test]
+fn the_first_process_refuses_numbers_that_are_not_handles() {
+    let mut child = link_to_this_process();
+    let event = new_event();
+
+    // 0 is no handle. The numbers just below zero are what Windows reads as "this process" and
+    // "this thread": copied out of a child, they would be handles to the child itself.
+    for number in [0, (-2i64) as u64, (-6i64) as u64, 1 << 40] {
+        let error = child.deposit(&[number_of(&event), number]).unwrap_err();
+        assert_eq!(
+            error.code(),
+            ERROR_INVALID_HANDLE.to_hresult(),
+            "for the number {number:#x}"
+        );
     }
+    // A number that could be a handle and is none of the child's is refused by Windows.
+    let error = child.deposit(&[0x7fff_fff0]).unwrap_err();
+    assert_eq!(error.code(), ERROR_INVALID_HANDLE.to_hresult());
 
-    let mut oob = OutOfBandMessage {
-        target_process_id: std::process::id(),
-        channel_handles: handles.clone(),
-        shmem_handles: vec![],
-        big_data_receiver_handle: None,
+    // The child is still served.
+    let tickets = child.deposit(&[number_of(&event)]).unwrap();
+    assert_eq!(broker::redeem(&tickets).unwrap().len(), 1);
+}
+
+#[test]
+fn a_request_that_is_not_one_ends_the_service() {
+    let event = new_event();
+
+    let mut child = link_to_this_process();
+    // An operation that does not exist.
+    assert!(child.send_raw(&[9, 0, 0, 0, 0]).is_err());
+    // The first process has closed its end: nothing more is answered.
+    assert!(child.deposit(&[number_of(&event)]).is_err());
+
+    let mut child = link_to_this_process();
+    // A deposit that says two handles and brings one.
+    let mut request = vec![1u8];
+    request.extend_from_slice(&2u32.to_le_bytes());
+    request.extend_from_slice(&number_of(&event).to_le_bytes());
+    assert!(child.send_raw(&request).is_err());
+}
+
+#[test]
+fn a_sending_end_survives_being_a_handle() {
+    let (sender, receiver) = ipc::channel::<String>().unwrap();
+    let handle: OwnedHandle = sender.into();
+    assert!(!handle.as_raw_handle().is_null());
+    let sender: IpcSender<String> = handle.into();
+    sender.send("as before".to_owned()).unwrap();
+    assert_eq!(receiver.recv().unwrap(), "as before");
+}
+
+/// Write a message as `OsIpcSender::send` writes it, with out-of-band bytes of the test's own.
+fn send_with_oob_bytes(sender: &OsIpcSender, data: &[u8], oob_bytes: &[u8]) {
+    let header = MessageHeader {
+        data_len: data.len() as u32,
+        oob_len: oob_bytes.len() as u32,
     };
-
-    let result = oob.recover_handles();
-
-    assert!(result.is_ok());
-    assert_eq!(oob.channel_handles.len(), 3);
-    for (i, handle) in oob.channel_handles.iter().enumerate() {
-        assert_ne!(*handle, handles[i]);
-        assert_ne!(*handle, INVALID_HANDLE_VALUE.0 as isize);
-    }
-
-    // Clean up the handles
-    for handle in handles {
-        unsafe { CloseHandle(HANDLE(handle as _)) }.expect("Failed to close handle");
-    }
-    for handle in oob.channel_handles {
-        unsafe { CloseHandle(HANDLE(handle as _)) }.expect("Failed to close handle");
-    }
-}
-
-#[test]
-fn test_recover_handles_empty_channel_handles() {
-    let mut oob = OutOfBandMessage {
-        target_process_id: std::process::id(),
-        channel_handles: vec![],
-        shmem_handles: vec![],
-        big_data_receiver_handle: None,
+    let header_bytes = unsafe {
+        slice::from_raw_parts(&header as *const _ as *const u8, mem::size_of_val(&header))
     };
-
-    let result = oob.recover_handles();
-
-    assert!(result.is_ok());
-    assert_eq!(oob.channel_handles.len(), 0);
+    let mut message = header_bytes.to_vec();
+    message.extend_from_slice(data);
+    message.extend_from_slice(oob_bytes);
+    write_buf(&sender.handle, &message, AtomicMode::Atomic).unwrap();
 }
 
 #[test]
-fn test_recover_handles_duplicates_shmem_handles() {
-    let mut handles = Vec::new();
-    let mut sizes = Vec::new();
+fn a_message_whose_handles_cannot_be_had_is_an_error_and_is_gone() {
+    let (sender, receiver) = channel().unwrap();
 
-    // Create some dummy shared memory handles
-    for _ in 0..3 {
-        let file_mapping = unsafe {
-            CreateFileMappingA(
-                INVALID_HANDLE_VALUE,
-                None,
-                PAGE_READWRITE,
-                0,
-                1024,
-                PCSTR::null(),
+    sender.send(b"first", vec![], vec![]).unwrap();
+    // A ticket that nobody holds, as a process that is no child of this one would send it, or
+    // one that sends the same message twice.
+    let forged = OutOfBandMessage {
+        channel_tickets: vec![[0x5A; 16]],
+        shmem_tickets: vec![],
+        big_data_receiver_ticket: None,
+    };
+    send_with_oob_bytes(&sender, b"forged", &postcard::to_allocvec(&forged).unwrap());
+    // Out-of-band bytes that are no list of tickets at all.
+    send_with_oob_bytes(&sender, b"garbled", &[0xFF; 7]);
+    sender.send(b"last", vec![], vec![]).unwrap();
+
+    assert_eq!(receiver.recv().unwrap().data, b"first");
+    for _ in 0..2 {
+        let error = receiver.recv().unwrap_err();
+        assert!(
+            !error.channel_is_closed(),
+            "it is an error, not the end of the channel"
+        );
+    }
+    // The messages that failed are gone, and the channel goes on.
+    assert_eq!(receiver.recv().unwrap().data, b"last");
+}
+
+/// Wait for a spawned process to connect to `server`, for at most [`PATIENCE`].
+fn accept(server: OsIpcOneShotServer, child: &mut Child) -> (OsIpcReceiver, IpcMessage) {
+    let (result_sender, result_receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = result_sender.send(server.accept());
+    });
+    match result_receiver.recv_timeout(PATIENCE) {
+        Ok(result) => result.expect("the other process connects"),
+        Err(_) => {
+            let _ = child.kill();
+            panic!("the other process did not connect in {PATIENCE:?}");
+        },
+    }
+}
+
+fn receive(receiver: &OsIpcReceiver, child: &mut Child) -> IpcMessage {
+    match receiver.try_recv_timeout(PATIENCE) {
+        Ok(message) => message,
+        Err(error) => {
+            let _ = child.kill();
+            panic!("nothing came from the other process in {PATIENCE:?}: {error}");
+        },
+    }
+}
+
+/// More than one write to a pipe holds, so that the data goes through a channel of its own,
+/// whose receiving end travels as a handle.
+fn big_data() -> Vec<u8> {
+    (0..300_000u32).map(|i| (i % 251) as u8).collect()
+}
+
+#[test]
+fn cross_process_handles_both_ways_through_the_first_process() {
+    if let Some(name) = get_channel_name_arg("server") {
+        // The spawned process. `spawn_server` gave it a control pipe.
+        assert!(broker::is_child());
+        let to_parent = OsIpcSender::connect(name).unwrap();
+        let (sub_sender, sub_receiver) = channel().unwrap();
+        let memory = OsIpcSharedMemory::from_bytes(b"from the child");
+        to_parent
+            .send(
+                &big_data(),
+                vec![OsIpcChannel::Sender(sub_sender)],
+                vec![memory],
             )
-        }
-        .expect("Failed to create file mapping");
-        handles.push(file_mapping.0 as isize);
-        sizes.push(1024u64);
-    }
+            .unwrap();
 
-    let mut oob = OutOfBandMessage {
-        target_process_id: std::process::id(),
-        channel_handles: vec![],
-        shmem_handles: handles.clone().into_iter().zip(sizes).collect(),
-        big_data_receiver_handle: None,
-    };
+        let mut answer = sub_receiver.recv().unwrap();
+        assert_eq!(answer.data, big_data());
+        assert_eq!(
+            &*answer.os_ipc_shared_memory_regions[0],
+            b"from the first process"
+        );
+        // A receiving end, with a message already waiting in it.
+        let waiting = answer.os_ipc_channels[0].to_receiver();
+        assert_eq!(waiting.recv().unwrap().data, b"waiting");
+        let reply = answer.os_ipc_channels[1].to_sender();
+        reply.send(b"all of it arrived", vec![], vec![]).unwrap();
 
-    let result = oob.recover_handles();
-
-    assert!(result.is_ok());
-    assert_eq!(oob.shmem_handles.len(), 3);
-    for (handle, size) in &oob.shmem_handles {
-        assert_ne!(*handle, INVALID_HANDLE_VALUE.0 as isize);
-        assert_eq!(*size, 1024);
-
-        // Verify that the new handle is valid and different from the original
-        let new_handle = HANDLE(*handle as _);
-        assert!(unsafe { CompareObjectHandles(new_handle, INVALID_HANDLE_VALUE) } == false);
-
-        // Clean up the duplicated handle
-        unsafe { CloseHandle(new_handle) }.expect("Failed to close duplicated handle");
-    }
-
-    // Clean up the original handles
-    for handle in handles.into_iter() {
-        unsafe { CloseHandle(HANDLE(handle as _)) }.expect("Failed to close original handle");
-    }
-}
-
-#[test]
-fn test_recover_handles_empty_shmem_handles() {
-    let mut oob = OutOfBandMessage {
-        target_process_id: std::process::id(),
-        channel_handles: vec![],
-        shmem_handles: vec![],
-        big_data_receiver_handle: None,
-    };
-
-    let result = oob.recover_handles();
-
-    assert!(result.is_ok());
-    assert!(oob.shmem_handles.is_empty());
-}
-
-#[test]
-fn test_recover_handles_duplicates_big_data_receiver_handle() {
-    let event = unsafe { CreateEventA(None, false, false, None) }.expect("Failed to create event");
-    let event_handle = event.0 as isize;
-
-    let mut oob = OutOfBandMessage {
-        target_process_id: std::process::id(),
-        channel_handles: vec![],
-        shmem_handles: vec![],
-        big_data_receiver_handle: Some((event_handle, 1024)),
-    };
-
-    let result = oob.recover_handles();
-
-    assert!(result.is_ok());
-    if let Some((handle, _)) = oob.big_data_receiver_handle {
-        assert_ne!(handle, event_handle);
         unsafe {
-            let new_handle = HANDLE(handle as _);
-            assert!(CompareObjectHandles(event, new_handle).as_bool());
-            CloseHandle(new_handle).expect("Failed to close duplicated handle");
+            libc::exit(0);
         }
-    } else {
-        panic!("big_data_receiver_handle is None after recovery");
     }
 
-    unsafe { CloseHandle(event).expect("Failed to close original event handle") };
-}
-
-#[test]
-fn test_recover_handles_with_no_big_data_receiver() {
-    let mut handles = Vec::new();
-
-    // Create some dummy event handles
-    for _ in 0..5 {
-        let event =
-            unsafe { CreateEventA(None, false, false, None) }.expect("Failed to create event");
-        handles.push(event.0 as isize);
-    }
-    let mut oob = OutOfBandMessage {
-        target_process_id: std::process::id(),
-        channel_handles: vec![handles[0], handles[1], handles[2]],
-        shmem_handles: vec![(handles[3], 100), (handles[4], 200)],
-        big_data_receiver_handle: None,
-    };
-
-    let result = oob.recover_handles();
-
-    assert!(result.is_ok());
-    assert_eq!(oob.channel_handles.len(), 3);
-    assert_eq!(oob.shmem_handles.len(), 2);
-    assert!(oob.big_data_receiver_handle.is_none());
-
-    // Verify that the handles have been duplicated (i.e., they're different from the original handles)
-    for (i, handle) in oob.channel_handles.iter().enumerate() {
-        assert_ne!(*handle, handles[i]);
-    }
-    for (i, (handle, _)) in oob.shmem_handles.iter().enumerate() {
-        assert_ne!(*handle, handles[i + 3]);
-    }
-
-    // Clean up the original handles
-    for handle in handles {
-        unsafe { CloseHandle(HANDLE(handle as _)) }.expect("Failed to close handle");
-    }
-}
-
-#[test]
-fn test_recover_handles_fails_with_arbitrary_process_id() {
-    let mut oob = OutOfBandMessage {
-        target_process_id: 0, // Use 0 as an invalid process ID
-        channel_handles: vec![],
-        shmem_handles: vec![],
-        big_data_receiver_handle: None,
-    };
-
-    let result = oob.recover_handles();
-
-    assert!(result.is_err());
-    // The exact error code might vary, but it should be an error
-    assert!(result.unwrap_err().code() != HRESULT(0i32));
-}
-
-#[test]
-fn test_recover_handles_fails_with_invalid_handles() {
-    let mut handles = Vec::new();
-
-    // Create some dummy event handles
-    for _ in 0..3 {
-        let event =
-            unsafe { CreateEventA(None, false, false, None) }.expect("Failed to create event");
-        handles.push(event.0 as isize);
-    }
-
-    let mut oob = OutOfBandMessage {
-        target_process_id: std::process::id(),
-        channel_handles: handles.clone(),
-        shmem_handles: vec![],
-        big_data_receiver_handle: None,
-    };
-
-    // Close the handles to make them invalid
-    for handle in handles.clone().into_iter() {
-        unsafe { CloseHandle(HANDLE(handle as _)).expect("Failed to close handle") };
-    }
-
-    // Now try to recover the handles
-    let result = oob.recover_handles();
-
-    // The recovery should fail because the handles are now invalid
-    assert!(result.is_err());
-
-    // Check that the error is of the expected type
-    match result.unwrap_err() {
-        err if err.code() == ERROR_INVALID_HANDLE.to_hresult() => {},
-        err => panic!("Unexpected error: {:?}", err),
-    }
-
-    // Verify that the channel handles in oob are still the same (invalid) handles
-    assert_eq!(oob.channel_handles, handles);
-}
-
-#[test]
-fn test_recover_handles_large_number_of_handles() {
-    let mut oob = OutOfBandMessage {
-        target_process_id: std::process::id(),
-        channel_handles: Vec::new(),
-        shmem_handles: Vec::new(),
-        big_data_receiver_handle: None,
-    };
-
-    const NUM_HANDLES: usize = 1000;
-
-    // Create a large number of dummy event handles
-    for _ in 0..NUM_HANDLES {
-        let event =
-            unsafe { CreateEventA(None, false, false, None) }.expect("Failed to create event");
-        oob.channel_handles.push(event.0 as isize);
-    }
-
-    // Add some dummy shared memory handles
-    for _ in 0..NUM_HANDLES {
-        let mapping = unsafe {
-            CreateFileMappingA(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, 4096, None)
-        }
-        .expect("Failed to create file mapping");
-        oob.shmem_handles.push((mapping.0 as isize, 4096));
-    }
-
-    // Add a dummy big data receiver handle
-    let big_data_event =
-        unsafe { CreateEventA(None, false, false, None) }.expect("Failed to create big data event");
-    oob.big_data_receiver_handle = Some((big_data_event.0 as isize, 8192));
-
-    // Call recover_handles
-    oob.recover_handles().expect("Failed to recover handles");
-
-    // Verify that all handles were duplicated correctly
-    for handle in &oob.channel_handles {
-        assert_ne!(*handle, INVALID_HANDLE_VALUE.0 as isize);
-        assert!(unsafe { CloseHandle(HANDLE(*handle as _)) }.is_ok());
-    }
-
-    for (handle, _) in &oob.shmem_handles {
-        assert_ne!(*handle, INVALID_HANDLE_VALUE.0 as isize);
-        assert!(unsafe { CloseHandle(HANDLE(*handle as _)) }.is_ok());
-    }
-
-    if let Some((handle, _)) = oob.big_data_receiver_handle {
-        assert_ne!(handle, INVALID_HANDLE_VALUE.0 as isize);
-        assert!(unsafe { CloseHandle(HANDLE(handle as _)) }.is_ok());
-    }
-
-    assert_eq!(oob.channel_handles.len(), NUM_HANDLES);
-    assert_eq!(oob.shmem_handles.len(), NUM_HANDLES);
-    assert!(oob.big_data_receiver_handle.is_some());
-}
-
-#[test]
-fn test_recover_handles_channel() {
-    let (sender, _) = channel().unwrap();
-    let target_process_id = std::process::id();
-    let mut oob = OutOfBandMessage::new(target_process_id);
-
-    oob.channel_handles.push(sender.handle.as_raw().0 as _);
-
-    assert!(oob.recover_handles().is_ok());
-    assert_eq!(oob.channel_handles.len(), 1);
-    assert_ne!(oob.channel_handles[0], sender.handle.as_raw().0 as _);
-
-    // Clean up
-    unsafe { CloseHandle(HANDLE(oob.channel_handles[0] as _)).unwrap() };
-}
-
-#[test]
-fn test_recover_handles_shmem() {
-    let shmem = OsIpcSharedMemory::new(1024).unwrap();
-    let target_process_id = std::process::id();
-    let mut oob = OutOfBandMessage::new(target_process_id);
-
-    oob.shmem_handles.push((shmem.handle.as_raw().0 as _, 1024));
-
-    assert!(oob.recover_handles().is_ok());
-    assert_eq!(oob.shmem_handles.len(), 1);
-    assert_ne!(oob.shmem_handles[0].0, shmem.handle.as_raw().0 as _);
-
-    // Clean up
-    unsafe { CloseHandle(HANDLE(oob.shmem_handles[0].0 as _)).unwrap() };
-}
-
-#[test]
-fn test_recover_handles_different_process() {
-    let current_process_id = std::process::id();
-    let target_process_id = current_process_id + 1; // Different from current process
-    let mut oob = OutOfBandMessage::new(target_process_id);
-
-    // Create some real handles
-    let event_handle = unsafe { CreateEventA(None, true, false, None).unwrap() };
-    let file_mapping_handle = unsafe {
-        CreateFileMappingA(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, 1024, None).unwrap()
-    };
-    let big_data_event_handle = unsafe { CreateEventA(None, true, false, None).unwrap() };
-
-    // Add these handles to the OutOfBandMessage
-    oob.channel_handles.push(event_handle.0 as isize);
-    oob.shmem_handles
-        .push((file_mapping_handle.0 as isize, 1024));
-    oob.big_data_receiver_handle = Some((big_data_event_handle.0 as isize, 2048));
-
-    // Execute the function
-    assert!(oob.recover_handles().is_ok());
-
-    // Check that handles were duplicated correctly
-    assert_ne!(oob.channel_handles[0], event_handle.0 as isize);
-    assert_ne!(oob.shmem_handles[0].0, file_mapping_handle.0 as isize);
-    assert_ne!(
-        oob.big_data_receiver_handle.unwrap().0,
-        big_data_event_handle.0 as isize
+    let (server, name) = OsIpcOneShotServer::new().unwrap();
+    let mut child = spawn_server(
+        "cross_process_handles_both_ways_through_the_first_process",
+        &[("server", &*name)],
     );
 
-    // Verify that the new handles are valid
-    unsafe {
-        assert!(CompareObjectHandles(HANDLE(oob.channel_handles[0] as _), event_handle).as_bool());
-        assert!(
-            CompareObjectHandles(HANDLE(oob.shmem_handles[0].0 as _), file_mapping_handle)
-                .as_bool()
-        );
-        assert!(CompareObjectHandles(
-            HANDLE(oob.big_data_receiver_handle.unwrap().0 as _),
-            big_data_event_handle
+    let (_from_child, mut message) = accept(server, &mut child);
+    assert_eq!(message.data, big_data());
+    assert_eq!(&*message.os_ipc_shared_memory_regions[0], b"from the child");
+    let to_child = message.os_ipc_channels[0].to_sender();
+
+    let (waiting_sender, waiting_receiver) = channel().unwrap();
+    waiting_sender.send(b"waiting", vec![], vec![]).unwrap();
+    let (reply_sender, reply_receiver) = channel().unwrap();
+    let memory = OsIpcSharedMemory::from_bytes(b"from the first process");
+    to_child
+        .send(
+            &big_data(),
+            vec![
+                OsIpcChannel::Receiver(waiting_receiver),
+                OsIpcChannel::Sender(reply_sender),
+            ],
+            vec![memory],
         )
-        .as_bool());
-    }
+        .unwrap();
 
-    // Clean up
-    unsafe {
-        CloseHandle(event_handle).unwrap();
-        CloseHandle(file_mapping_handle).unwrap();
-        CloseHandle(big_data_event_handle).unwrap();
-        CloseHandle(HANDLE(oob.channel_handles[0] as _)).unwrap();
-        CloseHandle(HANDLE(oob.shmem_handles[0].0 as _)).unwrap();
-        CloseHandle(HANDLE(oob.big_data_receiver_handle.unwrap().0 as _)).unwrap();
-    }
+    assert_eq!(
+        receive(&reply_receiver, &mut child).data,
+        b"all of it arrived"
+    );
+    assert!(child.wait().expect("the child ends").success());
 }
 
 #[test]
-fn test_recover_handles_mixed_shmem_handles() {
-    let target_process_id = std::process::id();
-    let mut oob = OutOfBandMessage::new(target_process_id);
+fn cross_process_first_channel_as_an_inherited_handle() {
+    if let Some(number) = get_channel_name_arg("inherited") {
+        // The spawned process. Its first channel is a handle that it inherited: it looks up no
+        // name, and connects to nothing.
+        let number: usize = number.parse().unwrap();
+        let handle = unsafe { OwnedHandle::from_raw_handle(number as _) };
+        let to_parent: IpcSender<(String, IpcSender<String>)> = handle.into();
+        let (sender, receiver) = ipc::channel::<String>().unwrap();
+        to_parent
+            .send(("from the child".to_owned(), sender))
+            .unwrap();
+        assert_eq!(receiver.recv().unwrap(), "from the first process");
 
-    // Create a valid shared memory handle
-    let valid_handle = unsafe {
-        CreateFileMappingA(
-            INVALID_HANDLE_VALUE,
-            None,
-            PAGE_READWRITE,
-            0,
-            1024,
-            PCSTR::null(),
-        )
+        unsafe {
+            libc::exit(0);
+        }
     }
-    .expect("Failed to create file mapping");
 
-    // Add a mix of valid and invalid handles to shmem_handles
-    oob.shmem_handles.push((valid_handle.0 as isize, 1024));
-    oob.shmem_handles
-        .push((INVALID_HANDLE_VALUE.0 as isize, 512));
+    let (sender, receiver) = ipc::channel::<(String, IpcSender<String>)>().unwrap();
+    let handle: OwnedHandle = sender.into();
+    let number = (handle.as_raw_handle() as usize).to_string();
+    let mut child = spawn_server_inheriting(
+        "cross_process_first_channel_as_an_inherited_handle",
+        &[("inherited", &*number)],
+        &[handle.as_raw_handle()],
+    );
+    // The child has its own handle to the sending end now. With this one closed, the channel
+    // closes when the child ends.
+    drop(handle);
 
-    // Recover handles
-    assert!(oob.recover_handles().is_ok());
+    let (text, to_child) = match receiver.try_recv_timeout(PATIENCE) {
+        Ok(message) => message,
+        Err(error) => {
+            let _ = child.kill();
+            panic!("nothing came from the other process in {PATIENCE:?}: {error:?}");
+        },
+    };
+    assert_eq!(text, "from the child");
+    to_child.send("from the first process".to_owned()).unwrap();
+    assert!(child.wait().expect("the child ends").success());
 
-    // Verify that the valid handle was duplicated and the invalid handle remains unchanged
-    assert_ne!(oob.shmem_handles[0].0, valid_handle.0 as isize);
-    assert_ne!(oob.shmem_handles[0].0, INVALID_HANDLE_VALUE.0 as isize);
-    assert_ne!(oob.shmem_handles[1].0, INVALID_HANDLE_VALUE.0 as isize);
-    assert_ne!(oob.shmem_handles[1].0, target_process_id as isize);
-
-    // Clean up
-    unsafe {
-        CloseHandle(valid_handle).expect("Failed to close valid handle");
-        CloseHandle(HANDLE(oob.shmem_handles[0].0 as _))
-            .expect("Failed to close duplicated handle");
-        CloseHandle(HANDLE(oob.shmem_handles[1].0 as _)).expect("Failed to close invalid handle");
-    }
-}
-
-#[test]
-fn test_recover_handles_mixed_validity() {
-    let target_process_id = std::process::id();
-    let mut oob = OutOfBandMessage::new(target_process_id);
-
-    // Create some valid handles
-    let valid_handles: Vec<HANDLE> = (0..3)
-        .map(|_| unsafe { CreateEventA(None, false, false, None).unwrap() })
-        .collect();
-
-    // Mix valid and invalid handles
-    oob.channel_handles = vec![
-        valid_handles[0].0 as isize,
-        INVALID_HANDLE_VALUE.0 as isize,
-        valid_handles[1].0 as isize,
-        INVALID_HANDLE_VALUE.0 as isize,
-        valid_handles[2].0 as isize,
-    ];
-
-    assert!(oob.recover_handles().is_ok());
-
-    // Check that valid handles were duplicated and invalid ones were ignored
-    assert!(oob.channel_handles.len() == 5);
-    assert!(oob.channel_handles[0] != valid_handles[0].0 as isize);
-    assert!(oob.channel_handles[1] != INVALID_HANDLE_VALUE.0 as isize);
-    assert!(oob.channel_handles[2] != valid_handles[1].0 as isize);
-    assert!(oob.channel_handles[3] != INVALID_HANDLE_VALUE.0 as isize);
-    assert!(oob.channel_handles[4] != valid_handles[2].0 as isize);
-
-    // Clean up
-    for handle in valid_handles {
-        unsafe { CloseHandle(handle).unwrap() };
-    }
-}
-
-#[test]
-fn test_recover_handles_invalid_process() {
-    let mut oob = OutOfBandMessage::new(0); // Invalid process ID
-    oob.channel_handles.push(1); // Dummy handle
-
-    assert!(oob.recover_handles().is_err());
+    // The child has ended, and it held the only sending end.
+    assert!(matches!(
+        receiver.try_recv_timeout(PATIENCE),
+        Err(crate::TryRecvError::IpcError(crate::IpcError::Disconnected))
+    ));
 }

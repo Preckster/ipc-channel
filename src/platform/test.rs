@@ -6,6 +6,8 @@
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
+//
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topic `broker-handles`.
 
 use crate::platform::OsIpcSharedMemory;
 use crate::platform::{self, OsIpcChannel, OsIpcReceiverSet};
@@ -1112,16 +1114,17 @@ mod sync_test {
     }
 }
 
-// This test panics on Windows, because the other process will panic
-// when it detects that it receives handles that are intended for another
-// process.  It's marked as ignore/known-fail on Windows for this reason.
+// This test panicked on Windows in ipc-channel 0.23.1, because the other process
+// panicked when it detected that it received handles that were intended for another
+// process, and it was marked as ignore/known-fail there. With tickets
+// (`platform::windows::broker`) a handle is intended for whoever reads the message,
+// and the test runs.
 //
 // TODO -- this fails on OSX as well with a MACH_SEND_INVALID_RIGHT!
 // Needs investigation.  It may be a similar underlying issue, just done by
 // the kernel instead of explicitly (ports in a message that's already
 // buffered are intended for only one process).
 #[cfg(not(any(feature = "force-inprocess", target_os = "android", target_os = "ios")))]
-#[cfg_attr(any(target_os = "windows"), ignore)]
 #[test]
 fn cross_process_two_step_transfer_spawn() {
     let cookie: &[u8] = b"cookie";

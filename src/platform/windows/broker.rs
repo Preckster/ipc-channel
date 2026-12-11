@@ -1,0 +1,665 @@
+// Copyright (c) Preck.Dev
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+
+//! How a handle gets from one process to another without either process holding a handle to
+//! the other.
+//!
+//! A channel or a piece of shared memory inside a message is a handle, and a handle means
+//! something only in the process that holds it. ipc-channel 0.23.1 solved that from the sender's
+//! side: the sender opened the process that had made the pipe with `PROCESS_DUP_HANDLE`, copied
+//! its handle into it, and wrote the copy's number into the message; a receiver in another
+//! process opened that process again and copied the handle out. So every process that sent or
+//! received a handle had to be able to open another one with a right that amounts to full
+//! control of it. A process that is locked down must not have that right over anything.
+//!
+//! Here no process opens another. A message carries **tickets**, not handle numbers:
+//!
+//! * One process is **the first process**. It keeps a table from tickets to handles. A process
+//!   that nobody has told otherwise is its own first process, which is all that a program with
+//!   one process needs.
+//! * A **child** is a process that the first process started and gave one end of a control pipe
+//!   ([`ChildLink`]), which the child passed to [`enter_child`] before it did anything else. The
+//!   first process holds the child's process handle, from having started it.
+//! * To send handles, a process **deposits** them. The first process puts them into its table.
+//!   A child asks over its control pipe; the first process copies the handles out of the child
+//!   into its table, and the child then closes its own. Either way the answer is one ticket for
+//!   each handle, and the tickets travel in the message.
+//! * To receive, a process **redeems** the tickets of the message. The first process takes the
+//!   handles out of its table. A child asks over its control pipe; the first process moves the
+//!   handles into the child and answers with their numbers there.
+//!
+//! A ticket is 122 random bits from the system's generator. It can be redeemed once, by whoever
+//! received the message, in whichever process the receiving end of the channel is by then: a
+//! message that waits in a pipe while its receiver moves to another process keeps its meaning,
+//! which a handle number did not. Only the first process ever calls `DuplicateHandle` across
+//! processes, with the handles it got when it started its children, and nothing in this crate
+//! calls `OpenProcess`.
+//!
+//! What this costs: one exchange on the control pipe for each message with handles that a child
+//! sends, and one for each that it receives; nothing but a table look-up in the first process.
+//!
+//! What it does not do:
+//!
+//! * A handle whose message is never received stays in the table until the first process ends,
+//!   and a sending end among them keeps its channel open. (In 0.23.1 such handles stayed in the
+//!   process that had made the pipe.)
+//! * The first process does not look at what kind of object a child deposits, nor count how many
+//!   it holds for a child.
+//! * Two processes that are not a first process and its child cannot pass handles to each other:
+//!   the tickets of one mean nothing to the other, and the receiver gets an error.
+
+use std::collections::HashMap;
+use std::io;
+use std::mem;
+use std::os::windows::io::{
+    AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::thread;
+
+use uuid::Uuid;
+use windows::core::{Error as WinError, PCSTR};
+use windows::Win32::Foundation::{
+    DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, ERROR_BAD_LENGTH,
+    ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_NOT_FOUND, HANDLE,
+    INVALID_HANDLE_VALUE, WIN32_ERROR,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileA, GetFileType, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE,
+    FILE_TYPE_PIPE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Pipes::{
+    CreateNamedPipeA, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+};
+use windows::Win32::System::Threading::PROCESS_DUP_HANDLE;
+
+use super::{
+    dup_handle, make_pipe_id, make_pipe_name, move_handle_to_process, OsIpcSender, WinHandle,
+    CURRENT_PROCESS_HANDLE,
+};
+
+/// What stands for a handle while it is in a message.
+pub(super) type Ticket = [u8; 16];
+
+/// A ticket for the place of one that is not known yet, when only the size of a message matters.
+pub(super) const NO_TICKET: Ticket = [0; 16];
+
+/// One handle that a message takes with it.
+pub(super) enum Transfer<'a> {
+    /// The handle goes with the message: a sending or a receiving end.
+    Move(WinHandle),
+    /// The sender keeps its handle and the receiver gets one of its own: shared memory.
+    Copy(&'a WinHandle),
+}
+
+impl Transfer<'_> {
+    fn handle(&self) -> &WinHandle {
+        match self {
+            Transfer::Move(handle) => handle,
+            Transfer::Copy(handle) => handle,
+        }
+    }
+}
+
+/// The handles that the first process holds for messages that are on their way.
+static TABLE: LazyLock<Mutex<HashMap<Ticket, WinHandle>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Set once this process has put a handle into its own table, which only a first process does.
+static USED_OWN_TABLE: AtomicBool = AtomicBool::new(false);
+
+/// The control pipe of a child. Not set in a first process.
+static CONTROL: OnceLock<Mutex<ControlPipe>> = OnceLock::new();
+
+/// The most handles in one request. A message's tickets must fit into one write to a pipe
+/// (`PIPE_BUFFER_SIZE`), which is fewer than this.
+const MAX_HANDLES: usize = 8192;
+
+/// The largest request or answer on a control pipe, in bytes.
+const MAX_FRAME: usize = 8 + MAX_HANDLES * mem::size_of::<Ticket>();
+
+/// The size asked for the buffers of a control pipe.
+const CONTROL_BUFFER_SIZE: u32 = 64 * 1024;
+
+/// How an invalid handle is written on the control pipe. ipc-channel lets an end that has been
+/// used up travel as `INVALID_HANDLE_VALUE`, and it arrives as that. It is never passed to
+/// `DuplicateHandle`, which would read it as "the process itself".
+const NO_HANDLE: u64 = u64::MAX;
+
+const OP_DEPOSIT: u8 = 1;
+const OP_REDEEM: u8 = 2;
+const ANSWER_DONE: u8 = 0;
+const ANSWER_FAILED: u8 = 1;
+
+fn error(code: WIN32_ERROR, what: &'static str) -> WinError {
+    WinError::new(code.to_hresult(), what)
+}
+
+fn new_ticket() -> Ticket {
+    Uuid::new_v4().into_bytes()
+}
+
+fn handle_to_number(handle: &WinHandle) -> u64 {
+    if handle.is_valid() {
+        handle.as_raw().0 as usize as u64
+    } else {
+        NO_HANDLE
+    }
+}
+
+fn handle_from_number(number: u64) -> WinHandle {
+    if number == NO_HANDLE {
+        WinHandle::invalid()
+    } else {
+        WinHandle::new(HANDLE(number as usize as _))
+    }
+}
+
+/// Whether a number that a child sent can be one of its handles. Windows' handles are small
+/// positive numbers. The numbers below zero are what Windows reads as "the process itself" or
+/// "the thread itself", and those must not be copied out of a child as if they were pipes.
+fn is_plausible_handle(number: u64) -> bool {
+    number != 0 && number <= i32::MAX as u64
+}
+
+/// Hand over the handles of a message that is about to be sent, and get one ticket for each, in
+/// the same order. Either all of them are deposited or none is. The handles that were moved are
+/// closed in this process when this returns.
+pub(super) fn deposit(transfers: Vec<Transfer<'_>>) -> Result<Vec<Ticket>, WinError> {
+    if transfers.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(control) = CONTROL.get() {
+        let numbers: Vec<u64> = transfers
+            .iter()
+            .map(|transfer| handle_to_number(transfer.handle()))
+            .collect();
+        let mut control = control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The first process copies the handles out of this process. `transfers` is dropped
+        // when this returns, which closes this process's own handles of the ends that moved.
+        return control.deposit(&numbers);
+    }
+
+    USED_OWN_TABLE.store(true, Ordering::SeqCst);
+    let mut handles = Vec::with_capacity(transfers.len());
+    for transfer in transfers {
+        handles.push(match transfer {
+            Transfer::Move(handle) => handle,
+            Transfer::Copy(handle) => dup_handle(handle)?,
+        });
+    }
+    Ok(deposit_in_table(handles))
+}
+
+fn deposit_in_table(handles: Vec<WinHandle>) -> Vec<Ticket> {
+    let mut table = TABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    handles
+        .into_iter()
+        .map(|handle| {
+            let ticket = new_ticket();
+            table.insert(ticket, handle);
+            ticket
+        })
+        .collect()
+}
+
+/// Take the handles of `tickets` out of the table. A ticket that is not there (it was never
+/// given out, or it has been redeemed) fails the whole call, and the handles of the others are
+/// closed.
+fn take_from_table(tickets: &[Ticket]) -> Result<Vec<WinHandle>, WinError> {
+    let mut table = TABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut handles = Vec::with_capacity(tickets.len());
+    for ticket in tickets {
+        match table.remove(ticket) {
+            Some(handle) => handles.push(handle),
+            None => {
+                return Err(error(
+                    ERROR_NOT_FOUND,
+                    "a message names a handle that the first process does not hold",
+                ))
+            },
+        }
+    }
+    Ok(handles)
+}
+
+/// Exchange the tickets of a message that has been received for handles of this process, in the
+/// same order. A ticket can be redeemed once.
+pub(super) fn redeem(tickets: &[Ticket]) -> Result<Vec<WinHandle>, WinError> {
+    if tickets.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(control) = CONTROL.get() {
+        let mut control = control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        return control.redeem(tickets);
+    }
+    take_from_table(tickets)
+}
+
+/// How many handles the table of this process holds: those of messages that have been sent and
+/// not yet received.
+pub fn handles_in_transit() -> usize {
+    TABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
+}
+
+/// Make this process a child: from now on it deposits and redeems through `control`, the end of
+/// a control pipe that the process that started it made with [`ChildLink::new`] and let it
+/// inherit.
+///
+/// This must be the first thing that the process does with this crate. It fails if the process
+/// has already passed a handle as a first process, if it is a child already, or if `control` is
+/// not a pipe.
+pub fn enter_child(control: OwnedHandle) -> io::Result<()> {
+    let control = WinHandle::new(HANDLE(control.into_raw_handle()));
+    if unsafe { GetFileType(control.as_raw()) } != FILE_TYPE_PIPE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the handle for the control pipe is not a pipe",
+        ));
+    }
+    if USED_OWN_TABLE.load(Ordering::SeqCst) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "this process has already passed handles as a first process",
+        ));
+    }
+    CONTROL
+        .set(Mutex::new(ControlPipe { pipe: control }))
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "this process is a child already",
+            )
+        })
+}
+
+/// Whether [`enter_child`] has made this process a child.
+pub fn is_child() -> bool {
+    CONTROL.get().is_some()
+}
+
+/// A child's end of its control pipe.
+struct ControlPipe {
+    pipe: WinHandle,
+}
+
+impl ControlPipe {
+    fn deposit(&mut self, numbers: &[u64]) -> Result<Vec<Ticket>, WinError> {
+        let mut items = Vec::with_capacity(numbers.len() * 8);
+        for number in numbers {
+            items.extend_from_slice(&number.to_le_bytes());
+        }
+        let answer = self.exchange(OP_DEPOSIT, numbers.len(), &items)?;
+        if answer.len() != numbers.len() * mem::size_of::<Ticket>() {
+            return Err(error(ERROR_BAD_LENGTH, "the answer to a deposit"));
+        }
+        Ok(answer
+            .chunks_exact(mem::size_of::<Ticket>())
+            .map(|chunk| chunk.try_into().unwrap())
+            .collect())
+    }
+
+    fn redeem(&mut self, tickets: &[Ticket]) -> Result<Vec<WinHandle>, WinError> {
+        let answer = self.exchange(OP_REDEEM, tickets.len(), tickets.as_flattened())?;
+        if answer.len() != tickets.len() * 8 {
+            return Err(error(ERROR_BAD_LENGTH, "the answer to a redemption"));
+        }
+        Ok(answer
+            .chunks_exact(8)
+            .map(|chunk| handle_from_number(u64::from_le_bytes(chunk.try_into().unwrap())))
+            .collect())
+    }
+
+    /// One request and its answer. The caller holds the lock, so requests do not mix.
+    fn exchange(&mut self, op: u8, count: usize, items: &[u8]) -> Result<Vec<u8>, WinError> {
+        if count > MAX_HANDLES {
+            return Err(error(ERROR_BAD_LENGTH, "too many handles in one message"));
+        }
+        let mut request = Vec::with_capacity(5 + items.len());
+        request.push(op);
+        request.extend_from_slice(&(count as u32).to_le_bytes());
+        request.extend_from_slice(items);
+        write_frame(&self.pipe, &request)?;
+
+        let mut answer = read_frame(&self.pipe)?;
+        match answer.first() {
+            Some(&ANSWER_DONE) => {
+                answer.remove(0);
+                Ok(answer)
+            },
+            Some(&ANSWER_FAILED) if answer.len() == 5 => {
+                let code = u32::from_le_bytes(answer[1..5].try_into().unwrap());
+                Err(error(WIN32_ERROR(code), "the first process refused"))
+            },
+            _ => Err(error(ERROR_INVALID_DATA, "the answer of the first process")),
+        }
+    }
+}
+
+/// The first process's side of a child's control pipe, from before the child is started until
+/// it is served.
+///
+/// The process that starts a child makes one of these, lets the child inherit
+/// [`child_end`](ChildLink::child_end) (and nothing else of it), tells the child the handle's
+/// number, and calls [`serve`](ChildLink::serve) with the child's process handle as soon as the
+/// child exists. The child passes the handle to [`enter_child`].
+pub struct ChildLink {
+    server: WinHandle,
+    child_end: OwnedHandle,
+}
+
+impl ChildLink {
+    pub fn new() -> io::Result<ChildLink> {
+        let pipe_name = make_pipe_name(&make_pipe_id());
+        let name = PCSTR::from_raw(pipe_name.as_ptr() as *const u8);
+        // Both ends are made here, by this process, so that no other process ever looks the
+        // pipe up by its name: it has one instance, and that one is connected at once.
+        let server = unsafe {
+            CreateNamedPipeA(
+                name,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                CONTROL_BUFFER_SIZE,
+                CONTROL_BUFFER_SIZE,
+                0,
+                None,
+            )
+        }
+        .map(WinHandle::new)?;
+        let child_end = unsafe {
+            CreateFileA(
+                name,
+                FILE_GENERIC_WRITE.0 | FILE_GENERIC_READ.0,
+                FILE_SHARE_MODE(0),
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }?;
+        // SAFETY: the handle was just made, is valid, and has no other owner.
+        let child_end = unsafe { OwnedHandle::from_raw_handle(child_end.0) };
+        Ok(ChildLink { server, child_end })
+    }
+
+    /// The end of the control pipe that the child is to inherit. It is not inheritable as it
+    /// is made: the caller makes it so for the moment of the start, and not longer.
+    pub fn child_end(&self) -> RawHandle {
+        self.child_end.as_raw_handle()
+    }
+
+    /// Start to serve the child, on a thread of its own that ends when the child does.
+    ///
+    /// `process` is the child's process handle, as the call that started the child returned it.
+    /// A handle of its own with the right to duplicate handles and no other is kept until the
+    /// child has ended. This process's copy of the child's end is closed.
+    pub fn serve(self, process: BorrowedHandle<'_>) -> io::Result<()> {
+        let ChildLink { server, child_end } = self;
+        let mut for_duplicating = INVALID_HANDLE_VALUE;
+        unsafe {
+            DuplicateHandle(
+                CURRENT_PROCESS_HANDLE.as_raw(),
+                HANDLE(process.as_raw_handle()),
+                CURRENT_PROCESS_HANDLE.as_raw(),
+                &mut for_duplicating,
+                PROCESS_DUP_HANDLE.0,
+                false,
+                DUPLICATE_HANDLE_OPTIONS(0),
+            )
+        }?;
+        let process = WinHandle::new(for_duplicating);
+        // With this copy closed, the pipe breaks when the child ends, and the thread with it.
+        drop(child_end);
+        thread::Builder::new()
+            .name("IpcHandleBroker".to_owned())
+            .spawn(move || serve_child(&server, &process))?;
+        Ok(())
+    }
+}
+
+/// Answer a child's requests until its control pipe breaks, which is when the child has ended,
+/// or until it sends something that is not a request.
+fn serve_child(pipe: &WinHandle, process: &WinHandle) {
+    while let Ok(request) = read_frame(pipe) {
+        let Some(answer) = answer_request(&request, process) else {
+            break;
+        };
+        if write_frame(pipe, &answer).is_err() {
+            break;
+        }
+    }
+}
+
+/// The answer to one request of a child, or `None` if it was not a request.
+fn answer_request(request: &[u8], process: &WinHandle) -> Option<Vec<u8>> {
+    if request.len() < 5 {
+        return None;
+    }
+    let count = u32::from_le_bytes(request[1..5].try_into().unwrap()) as usize;
+    let items = &request[5..];
+    let result = match request[0] {
+        OP_DEPOSIT if items.len() == count * 8 => {
+            let numbers: Vec<u64> = items
+                .chunks_exact(8)
+                .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+                .collect();
+            deposit_for_child(&numbers, process).map(|tickets| tickets.as_flattened().to_vec())
+        },
+        OP_REDEEM if items.len() == count * mem::size_of::<Ticket>() => {
+            let tickets: Vec<Ticket> = items
+                .chunks_exact(mem::size_of::<Ticket>())
+                .map(|chunk| chunk.try_into().unwrap())
+                .collect();
+            redeem_for_child(&tickets, process).map(|numbers| {
+                numbers
+                    .iter()
+                    .flat_map(|number| number.to_le_bytes())
+                    .collect()
+            })
+        },
+        _ => return None,
+    };
+    Some(match result {
+        Ok(items) => {
+            let mut answer = Vec::with_capacity(1 + items.len());
+            answer.push(ANSWER_DONE);
+            answer.extend_from_slice(&items);
+            answer
+        },
+        Err(error) => {
+            let code = WIN32_ERROR::from_error(&error).unwrap_or(ERROR_INVALID_DATA);
+            let mut answer = Vec::with_capacity(5);
+            answer.push(ANSWER_FAILED);
+            answer.extend_from_slice(&code.0.to_le_bytes());
+            answer
+        },
+    })
+}
+
+/// Copy the handles that a child named out of it and into the table. The child keeps its own
+/// and closes those that are to move.
+fn deposit_for_child(numbers: &[u64], process: &WinHandle) -> Result<Vec<Ticket>, WinError> {
+    let mut handles = Vec::with_capacity(numbers.len());
+    for &number in numbers {
+        if number == NO_HANDLE {
+            handles.push(WinHandle::invalid());
+            continue;
+        }
+        if !is_plausible_handle(number) {
+            return Err(error(ERROR_INVALID_HANDLE, "not a handle of the child"));
+        }
+        let mut copy = INVALID_HANDLE_VALUE;
+        unsafe {
+            DuplicateHandle(
+                process.as_raw(),
+                HANDLE(number as usize as _),
+                CURRENT_PROCESS_HANDLE.as_raw(),
+                &mut copy,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }?;
+        handles.push(WinHandle::new(copy));
+    }
+    Ok(deposit_in_table(handles))
+}
+
+/// Move the handles of `tickets` out of the table and into a child, and say what their numbers
+/// are there.
+fn redeem_for_child(tickets: &[Ticket], process: &WinHandle) -> Result<Vec<u64>, WinError> {
+    let handles = take_from_table(tickets)?;
+    let mut numbers = Vec::with_capacity(handles.len());
+    for handle in handles {
+        // An invalid handle stays one; a valid one is closed here whether or not the child
+        // still exists to get it.
+        let mut moved = move_handle_to_process(handle, process)?;
+        numbers.push(handle_to_number(&moved));
+        // The number is the child's, not this process's: there is nothing to close here.
+        moved.take_raw();
+    }
+    Ok(numbers)
+}
+
+/// Write one request or answer: its length, then its bytes.
+fn write_frame(pipe: &WinHandle, bytes: &[u8]) -> Result<(), WinError> {
+    if bytes.len() > MAX_FRAME {
+        return Err(error(ERROR_BAD_LENGTH, "a request on the control pipe"));
+    }
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    frame.extend_from_slice(bytes);
+    let mut written = 0;
+    while written < frame.len() {
+        let mut count: u32 = 0;
+        unsafe {
+            WriteFile(
+                pipe.as_raw(),
+                Some(&frame[written..]),
+                Some(&mut count),
+                None,
+            )
+        }?;
+        if count == 0 {
+            return Err(error(ERROR_BROKEN_PIPE, "the control pipe"));
+        }
+        written += count as usize;
+    }
+    Ok(())
+}
+
+fn read_exactly(pipe: &WinHandle, buffer: &mut [u8]) -> Result<(), WinError> {
+    let mut read = 0;
+    while read < buffer.len() {
+        let mut count: u32 = 0;
+        unsafe {
+            ReadFile(
+                pipe.as_raw(),
+                Some(&mut buffer[read..]),
+                Some(&mut count),
+                None,
+            )
+        }?;
+        if count == 0 {
+            return Err(error(ERROR_BROKEN_PIPE, "the control pipe"));
+        }
+        read += count as usize;
+    }
+    Ok(())
+}
+
+/// Read one request or answer.
+fn read_frame(pipe: &WinHandle) -> Result<Vec<u8>, WinError> {
+    let mut length = [0u8; 4];
+    read_exactly(pipe, &mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > MAX_FRAME {
+        return Err(error(ERROR_BAD_LENGTH, "a request on the control pipe"));
+    }
+    let mut bytes = vec![0u8; length];
+    read_exactly(pipe, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// The sending end as a handle, for a child to inherit as its first channel. The handle is not
+/// inheritable as it comes.
+impl From<OsIpcSender> for OwnedHandle {
+    fn from(mut sender: OsIpcSender) -> OwnedHandle {
+        // SAFETY: the sender owned the handle, and gives it up here.
+        unsafe { OwnedHandle::from_raw_handle(sender.handle.take_raw().0) }
+    }
+}
+
+/// A sending end from the handle that its process inherited.
+impl From<OwnedHandle> for OsIpcSender {
+    fn from(handle: OwnedHandle) -> OsIpcSender {
+        OsIpcSender::from_handle(WinHandle::new(HANDLE(handle.into_raw_handle())))
+    }
+}
+
+#[cfg(test)]
+pub(super) mod testing {
+    //! What the tests need to act as a child towards a first process, without making the test
+    //! process itself a child.
+
+    use super::*;
+
+    /// A control pipe's child end that is used directly, as [`enter_child`] would use it.
+    pub(crate) struct Client(ControlPipe);
+
+    impl Client {
+        pub(crate) fn new(control: OwnedHandle) -> Client {
+            Client(ControlPipe {
+                pipe: WinHandle::new(HANDLE(control.into_raw_handle())),
+            })
+        }
+
+        pub(crate) fn deposit(&mut self, numbers: &[u64]) -> Result<Vec<Ticket>, WinError> {
+            self.0.deposit(numbers)
+        }
+
+        pub(crate) fn redeem(&mut self, tickets: &[Ticket]) -> Result<Vec<u64>, WinError> {
+            let handles = self.0.redeem(tickets)?;
+            Ok(handles
+                .into_iter()
+                .map(|mut handle| {
+                    let number = handle_to_number(&handle);
+                    handle.take_raw();
+                    number
+                })
+                .collect())
+        }
+
+        /// Send bytes that are not a request, and say whether the first process still answers.
+        pub(crate) fn send_raw(&mut self, bytes: &[u8]) -> Result<Vec<u8>, WinError> {
+            write_frame(&self.0.pipe, bytes)?;
+            read_frame(&self.0.pipe)
+        }
+    }
+
+    /// The child end of a link, taken out of it for a [`Client`] of this same process.
+    pub(crate) fn duplicate_child_end(link: &ChildLink) -> OwnedHandle {
+        link.child_end
+            .try_clone()
+            .expect("the child end can be duplicated")
+    }
+}
