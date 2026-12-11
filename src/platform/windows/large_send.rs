@@ -69,6 +69,10 @@ use super::{make_pipe_id, make_pipe_name, OsIpcReceiver, OsIpcSender, WinHandle}
 /// still there. It is also the step in which the limit is counted.
 pub const CHECK_EVERY: Duration = Duration::from_millis(100);
 
+/// The number of the error with which a `send` ends at the limit of [`set_large_send_limit`]:
+/// `ERROR_TIMEOUT` as an `HRESULT`, which is what `io::Error::raw_os_error` gives for it.
+pub const TIMED_OUT: i32 = 0x8007_05B4_u32 as i32;
+
 /// The limit of this process in milliseconds; 0 is none.
 static LIMIT: AtomicU64 = AtomicU64::new(0);
 
@@ -77,10 +81,15 @@ static LIMIT: AtomicU64 = AtomicU64::new(0);
 ///
 /// A large message is one that does not fit into one write to a pipe, about 64 KiB. When the
 /// limit has passed and the receiver has not taken all of the message, `send` returns an error
-/// whose code is `ERROR_TIMEOUT` (`io::ErrorKind::TimedOut`), and the message is lost: its
-/// receiver, if it reads on, gets an error in the message's place and then the messages after
-/// it. The limit is counted in steps of [`CHECK_EVERY`] that the message waited, so it is
-/// rounded up to whole steps, and the time that the computer was asleep does not count.
+/// whose code is `ERROR_TIMEOUT`, and the message is lost: its receiver, if it reads on, gets an
+/// error in the message's place and then the messages after it. The limit is counted in steps
+/// of [`CHECK_EVERY`] that the message waited, so it is rounded up to whole steps, and the time
+/// that the computer was asleep does not count.
+///
+/// How a caller knows that error: [`TIMED_OUT`] is its number. From `IpcSender::send` it comes
+/// as `IpcError::Io`, and the number is the `raw_os_error` of the `io::Error` in it. The kind of
+/// that `io::Error` is not `TimedOut`: ipc-channel passes Windows' errors on as `HRESULT`s,
+/// which Rust does not sort into kinds.
 ///
 /// A receiver that has ended, or has dropped its receiving end, is noticed within about
 /// [`CHECK_EVERY`] whatever the limit is.

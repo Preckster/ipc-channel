@@ -16,6 +16,7 @@
 //! is started with `--nocapture`, so the lines are in the output of `cargo test`.
 
 use std::env;
+use std::io;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -236,6 +237,11 @@ fn large_send_to_a_child_that_never_reads_ends_at_the_limit() {
         took.as_millis()
     );
     assert_eq!(code_of(&error), ERROR_TIMEOUT.to_hresult(), "{error:?}");
+    // As a caller of `IpcSender::send` sees it: an `io::Error` with this number.
+    assert_eq!(
+        io::Error::from(error).raw_os_error(),
+        Some(broker::LARGE_SEND_TIMED_OUT)
+    );
     // Not early: it was the limit that ended it. (A wait of Windows may end a little before
     // its time, so the limit is not required to the millisecond.)
     assert!(took >= LIMIT - Duration::from_millis(500), "{took:?}");

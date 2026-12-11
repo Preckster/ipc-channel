@@ -89,6 +89,7 @@ use super::{
 
 pub use super::large_send::{
     large_send_limit, set_large_send_limit, CHECK_EVERY as LARGE_SEND_CHECK_EVERY,
+    TIMED_OUT as LARGE_SEND_TIMED_OUT,
 };
 
 /// What stands for a handle while it is in a message.
