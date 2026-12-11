@@ -1,3 +1,10 @@
+> [!NOTE]
+>
+> This repository is a fork of ipc-channel. It is **not the ipc-channel
+> project** and is not affiliated with it. See [PRECK.md](./PRECK.md) for what
+> is different here. If you want ipc-channel, go to
+> [servo/ipc-channel](https://github.com/servo/ipc-channel).
+
 `ipc-channel` is an inter-process implementation of Rust channels (which were inspired by CSP[^CSP]).
 
 A Rust channel is a unidirectional, FIFO queue of messages which can be used to send messages between threads in a single operating system process.
