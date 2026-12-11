@@ -406,3 +406,6 @@ fn cross_process_first_channel_as_an_inherited_handle() {
         Err(crate::TryRecvError::IpcError(crate::IpcError::Disconnected))
     ));
 }
+
+#[path = "large_send_tests.rs"]
+mod large_send;
