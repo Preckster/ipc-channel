@@ -6,6 +6,8 @@
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
+//
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topic `broker-handles`.
 
 use crate::error::SerDeError;
 use crate::platform::{self, OsIpcChannel, OsIpcReceiver, OsIpcReceiverSet, OsIpcSender};
@@ -23,6 +25,9 @@ use std::io;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::time::Duration;
+
+#[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
+mod handle;
 
 thread_local! {
     static OS_IPC_CHANNELS_FOR_DESERIALIZATION: RefCell<Vec<OsOpaqueIpcChannel>> =

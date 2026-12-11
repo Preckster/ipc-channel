@@ -6,6 +6,8 @@
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
+//
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topic `broker-handles`.
 
 #[cfg(all(
     not(feature = "force-inprocess"),
@@ -45,6 +47,8 @@ mod windows;
 mod os {
     pub use super::windows::*;
 }
+#[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
+pub use self::windows::broker;
 
 #[cfg(any(
     feature = "force-inprocess",

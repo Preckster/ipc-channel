@@ -6,6 +6,8 @@
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
+//
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topic `broker-handles`.
 
 use std::cell::RefCell;
 #[cfg(not(any(feature = "force-inprocess", target_os = "android", target_os = "ios")))]
@@ -91,6 +93,8 @@ impl Wait for libc::pid_t {
 // cross-process spawn server tests.
 #[cfg(not(any(feature = "force-inprocess", target_os = "android", target_os = "ios")))]
 pub fn get_channel_name_arg(which: &str) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    windows_child::enter_if_spawned();
     for arg in env::args() {
         let arg_str = &*format!("channel_name-{which}:");
         if let Some(arg) = arg.strip_prefix(arg_str) {
@@ -104,7 +108,18 @@ pub fn get_channel_name_arg(which: &str) -> Option<String> {
 // cross-process spawn server tests.
 #[cfg(not(any(feature = "force-inprocess", target_os = "android", target_os = "ios",)))]
 pub fn spawn_server(test_name: &str, server_args: &[(&str, &str)]) -> process::Child {
-    Command::new(env::current_exe().unwrap())
+    #[cfg(target_os = "windows")]
+    return spawn_server_inheriting(test_name, server_args, &[]);
+    #[cfg(not(target_os = "windows"))]
+    server_command(test_name, server_args)
+        .spawn()
+        .expect("failed to execute server process")
+}
+
+#[cfg(not(any(feature = "force-inprocess", target_os = "android", target_os = "ios",)))]
+fn server_command(test_name: &str, server_args: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env::current_exe().unwrap());
+    command
         .arg(test_name)
         .args(
             server_args
@@ -113,9 +128,86 @@ pub fn spawn_server(test_name: &str, server_args: &[(&str, &str)]) -> process::C
         )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to execute server process")
+        .stderr(Stdio::null());
+    command
+}
+
+/// On Windows a spawned test process is a child of the test process in the sense of
+/// `platform::broker`: it is given a control pipe, so that handles can pass between the two.
+#[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
+pub fn spawn_server_inheriting(
+    test_name: &str,
+    server_args: &[(&str, &str)],
+    handles: &[std::os::windows::io::RawHandle],
+) -> process::Child {
+    windows_child::spawn(server_command(test_name, server_args), handles)
+}
+
+#[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
+mod windows_child {
+    use std::env;
+    use std::os::windows::io::{AsHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::process::{Child, Command};
+    use std::sync::{Mutex, Once};
+
+    use windows::Win32::Foundation::{
+        SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
+    };
+
+    use crate::platform::broker::{self, ChildLink};
+
+    const CONTROL_PIPE_ARG: &str = "control_pipe:";
+
+    /// One start at a time: a handle is inheritable only while its own child is started, so
+    /// that no other child gets it too.
+    static STARTING: Mutex<()> = Mutex::new(());
+
+    fn set_inheritable(handle: RawHandle, inheritable: bool) {
+        let flags = if inheritable {
+            HANDLE_FLAG_INHERIT
+        } else {
+            HANDLE_FLAGS(0)
+        };
+        unsafe { SetHandleInformation(HANDLE(handle), HANDLE_FLAG_INHERIT.0, flags) }
+            .expect("the handle's inheritance can be set");
+    }
+
+    /// Start `command` with a control pipe, and with `handles` inherited as well.
+    pub fn spawn(mut command: Command, handles: &[RawHandle]) -> Child {
+        let link = ChildLink::new().expect("a control pipe");
+        command.arg(format!("{CONTROL_PIPE_ARG}{}", link.child_end() as usize));
+        let inherited: Vec<RawHandle> = handles.iter().copied().chain([link.child_end()]).collect();
+
+        let child = {
+            let _one_at_a_time = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+            for &handle in &inherited {
+                set_inheritable(handle, true);
+            }
+            let child = command.spawn();
+            for &handle in &inherited {
+                set_inheritable(handle, false);
+            }
+            child.expect("failed to execute server process")
+        };
+        link.serve(child.as_handle()).expect("the child is served");
+        child
+    }
+
+    /// In a spawned test process: become a child, with the control pipe named on the command
+    /// line. In the test process itself this does nothing.
+    pub fn enter_if_spawned() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            for arg in env::args() {
+                if let Some(number) = arg.strip_prefix(CONTROL_PIPE_ARG) {
+                    let number: usize = number.parse().expect("the number of a handle");
+                    // SAFETY: the process that started this one made the handle for it.
+                    let control = unsafe { OwnedHandle::from_raw_handle(number as _) };
+                    broker::enter_child(control).expect("the control pipe is entered");
+                }
+            }
+        });
+    }
 }
 
 type Person = (String, u32);
