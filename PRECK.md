@@ -68,3 +68,4 @@ from upstream*, *dropped*.
 | --- | --- | --- | --- | --- |
 | `github` | Removes ipc-channel's `.github` directory, with its workflow. | Workflows that arrive with another project's files would run here. | None. Ours by nature. | ours only; never offered |
 | `preck` | Adds this file, and a notice at the top of `README.md` that points to it. | So that nobody mistakes this repository for ipc-channel. | None. Ours by nature. | ours only; never offered |
+| `lock` | Adds `Cargo.lock`, which ipc-channel does not keep (its `.gitignore` names the file, so it is added with `git add -f`). | This repository runs no checks of its own. The browser's checks run this crate's tests in a checkout of the commit that the browser pins, with `cargo test --locked`, and they must build the same crates every time. The file has no effect on a program that depends on this crate: Cargo reads the lock file of the program. | None. Ours by nature. | ours only; never offered |
