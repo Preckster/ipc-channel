@@ -47,7 +47,9 @@
 //!
 //! * A handle whose message is never received stays in the table until the first process ends,
 //!   and a sending end among them keeps its channel open. (In 0.23.1 such handles stayed in the
-//!   process that had made the pipe.)
+//!   process that had made the pipe.) A message that could not be sent is not one of these: its
+//!   sender takes its handles back, and so does the sender of a large message that finds its
+//!   receiver gone while it waits (see `large_send`).
 //! * The first process does not look at what kind of object a child deposits, nor count how many
 //!   it holds for a child.
 //! * Two processes that are not a first process and its child cannot pass handles to each other:
@@ -83,6 +85,11 @@ use windows::Win32::System::Threading::PROCESS_DUP_HANDLE;
 use super::{
     dup_handle, make_pipe_id, make_pipe_name, move_handle_to_process, OsIpcSender, WinHandle,
     CURRENT_PROCESS_HANDLE,
+};
+
+pub use super::large_send::{
+    large_send_limit, set_large_send_limit, CHECK_EVERY as LARGE_SEND_CHECK_EVERY,
+    TIMED_OUT as LARGE_SEND_TIMED_OUT,
 };
 
 /// What stands for a handle while it is in a message.

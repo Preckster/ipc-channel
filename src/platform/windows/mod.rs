@@ -7,7 +7,8 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 //
-// Changed in the fork Preckster/ipc-channel: see PRECK.md, topic `broker-handles`.
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles` and
+// `large-send`.
 use crate::ipc::IpcMessage;
 use postcard;
 use serde_core;
@@ -67,6 +68,8 @@ mod aliased_cell;
 pub mod broker;
 
 use self::aliased_cell::AliasedCell;
+
+mod large_send;
 
 #[cfg(test)]
 mod tests;
@@ -1330,6 +1333,7 @@ impl OsIpcSender {
     }
 
     /// An internal-use-only send method that sends just raw data, with no header.
+    #[allow(dead_code)]
     fn send_raw(&self, data: &[u8]) -> Result<(), WinError> {
         win32_trace!(
             "[c {:?}] writing {} bytes raw to (pid {}->{})",
@@ -1393,7 +1397,7 @@ impl OsIpcSender {
         let big_data_sender: Option<OsIpcSender> =
             if OsIpcSender::needs_fragmentation(data.len(), &oob) {
                 // We need to create a channel for the big data
-                let (sender, receiver) = channel()?;
+                let (sender, receiver) = large_send::channel()?;
 
                 // Put the receiver in the OOB data
                 let handle = receiver.reader.into_inner().handle.take();
@@ -1406,8 +1410,8 @@ impl OsIpcSender {
             };
 
         let tickets = broker::deposit(transfers)?;
-        for (place, ticket) in oob.tickets_mut().zip(tickets) {
-            *place = ticket;
+        for (place, ticket) in oob.tickets_mut().zip(&tickets) {
+            *place = *ticket;
         }
 
         // If we need to send OOB data, serialize it
@@ -1440,8 +1444,9 @@ impl OsIpcSender {
             full_message.extend_from_slice(&oob_data);
             assert!(full_message.len() == full_in_band_len);
 
-            write_buf(&self.handle, &full_message, AtomicMode::Atomic)?;
-            big_data_sender.send_raw(data)?;
+            write_buf(&self.handle, &full_message, AtomicMode::Atomic)
+                .map_err(|error| large_send::take_back(&tickets, error))?;
+            large_send::write(self, &big_data_sender, data, &tickets)?;
         } else {
             full_message.extend_from_slice(data);
             full_message.extend_from_slice(&oob_data);
@@ -1450,7 +1455,8 @@ impl OsIpcSender {
             // Write needs to be atomic, since otherwise concurrent sending
             // could result in parts of different messages getting intermixed,
             // and the receiver would not be able to extract the individual messages.
-            write_buf(&self.handle, &full_message, AtomicMode::Atomic)?;
+            write_buf(&self.handle, &full_message, AtomicMode::Atomic)
+                .map_err(|error| large_send::take_back(&tickets, error))?;
         }
 
         Ok(())
