@@ -10,6 +10,7 @@
 //! ipc-channel's tests of `recover_handles`, which opened the other process; nothing does that
 //! any more.
 
+use std::io;
 use std::mem;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::process::Child;
@@ -29,7 +30,7 @@ use super::{
     channel, write_buf, AtomicMode, MessageHeader, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
     OsIpcSender, OutOfBandMessage, WinHandle,
 };
-use crate::ipc::{self, IpcMessage, IpcSender};
+use crate::ipc::{self, IpcMessage, IpcReceiver, IpcSender};
 use crate::platform::OsIpcSharedMemory;
 use crate::test::{get_channel_name_arg, spawn_server, spawn_server_inheriting};
 
@@ -215,6 +216,50 @@ fn a_sending_end_survives_being_a_handle() {
     let sender: IpcSender<String> = handle.into();
     sender.send("as before".to_owned()).unwrap();
     assert_eq!(receiver.recv().unwrap(), "as before");
+}
+
+#[test]
+fn a_receiving_end_survives_being_a_handle() {
+    let (sender, receiver) = ipc::channel::<String>().unwrap();
+    // A message that was sent and not read waits in the pipe, not in the receiving end, so it
+    // goes where the handle goes.
+    sender.send("sent before".to_owned()).unwrap();
+    let handle = OwnedHandle::try_from(receiver).unwrap();
+    assert!(!handle.as_raw_handle().is_null());
+    let receiver: IpcReceiver<String> = handle.into();
+    sender.send("sent after".to_owned()).unwrap();
+    assert_eq!(receiver.recv().unwrap(), "sent before");
+    assert_eq!(receiver.recv().unwrap(), "sent after");
+}
+
+#[test]
+fn a_receiving_end_that_waited_for_nothing_becomes_a_handle() {
+    let (sender, receiver) = ipc::channel::<String>().unwrap();
+    // Nothing has been sent, so this leaves a read waiting on the pipe, and the read holds the
+    // handle until it is given up.
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(crate::TryRecvError::Empty)
+    ));
+    let handle = OwnedHandle::try_from(receiver).unwrap();
+    assert!(!handle.as_raw_handle().is_null());
+    let receiver: IpcReceiver<String> = handle.into();
+    sender.send("sent after".to_owned()).unwrap();
+    assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap(), "sent after");
+}
+
+#[test]
+fn a_receiving_end_that_holds_bytes_does_not_become_a_handle() {
+    let (sender, receiver) = ipc::channel::<String>().unwrap();
+    // Both messages are in the pipe before the first read, and one read takes the bytes of
+    // both. The second then waits in the receiving end, and would stay behind.
+    sender.send("first".to_owned()).unwrap();
+    sender.send("second".to_owned()).unwrap();
+    assert_eq!(receiver.recv().unwrap(), "first");
+    let error = OwnedHandle::try_from(receiver).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    // The receiving end was closed with the error, so nothing can be sent any more.
+    assert!(sender.send("third".to_owned()).is_err());
 }
 
 /// Write a message as `OsIpcSender::send` writes it, with out-of-band bytes of the test's own.
@@ -405,6 +450,74 @@ fn cross_process_first_channel_as_an_inherited_handle() {
         receiver.try_recv_timeout(PATIENCE),
         Err(crate::TryRecvError::IpcError(crate::IpcError::Disconnected))
     ));
+}
+
+/// What a spawned process says on a channel, or a panic after [`PATIENCE`].
+fn hear(receiver: &IpcReceiver<String>, child: &mut Child) -> String {
+    match receiver.try_recv_timeout(PATIENCE) {
+        Ok(text) => text,
+        Err(error) => {
+            let _ = child.kill();
+            panic!("nothing came from the other process in {PATIENCE:?}: {error:?}");
+        },
+    }
+}
+
+#[test]
+fn cross_process_receiving_end_as_an_inherited_handle() {
+    if let Some(numbers) = get_channel_name_arg("inherited") {
+        // The spawned process. Both of its channels are handles that it inherited: it makes no
+        // channel, looks up no name, and connects to nothing.
+        let (to_parent, from_parent) = numbers.split_once(',').unwrap();
+        let own = |number: &str| {
+            let number: usize = number.parse().unwrap();
+            unsafe { OwnedHandle::from_raw_handle(number as _) }
+        };
+        let to_parent: IpcSender<String> = own(to_parent).into();
+        let from_parent: IpcReceiver<String> = own(from_parent).into();
+        // The first message was sent before this process existed.
+        assert_eq!(from_parent.recv().unwrap(), "sent before the child existed");
+        to_parent.send("heard the first".to_owned()).unwrap();
+        assert_eq!(from_parent.recv().unwrap(), "sent afterwards");
+        to_parent.send("heard the second".to_owned()).unwrap();
+        // The first process then drops the only sending end.
+        assert!(matches!(
+            from_parent.recv(),
+            Err(crate::IpcError::Disconnected)
+        ));
+
+        unsafe {
+            libc::exit(0);
+        }
+    }
+
+    let (to_parent, from_child) = ipc::channel::<String>().unwrap();
+    let (to_child, from_parent) = ipc::channel::<String>().unwrap();
+    to_child
+        .send("sent before the child existed".to_owned())
+        .unwrap();
+    let sending: OwnedHandle = to_parent.into();
+    let receiving = OwnedHandle::try_from(from_parent).unwrap();
+    let numbers = format!(
+        "{},{}",
+        sending.as_raw_handle() as usize,
+        receiving.as_raw_handle() as usize
+    );
+    let mut child = spawn_server_inheriting(
+        "cross_process_receiving_end_as_an_inherited_handle",
+        &[("inherited", &*numbers)],
+        &[sending.as_raw_handle(), receiving.as_raw_handle()],
+    );
+    // The child has its own handles to both ends now. With these closed, it holds the only
+    // sending end of the one channel and the only receiving end of the other.
+    drop(sending);
+    drop(receiving);
+
+    assert_eq!(hear(&from_child, &mut child), "heard the first");
+    to_child.send("sent afterwards".to_owned()).unwrap();
+    assert_eq!(hear(&from_child, &mut child), "heard the second");
+    drop(to_child);
+    assert!(child.wait().expect("the child ends").success());
 }
 
 #[path = "large_send_tests.rs"]
