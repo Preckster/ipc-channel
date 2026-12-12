@@ -83,8 +83,8 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::PROCESS_DUP_HANDLE;
 
 use super::{
-    dup_handle, make_pipe_id, make_pipe_name, move_handle_to_process, OsIpcSender, WinHandle,
-    CURRENT_PROCESS_HANDLE,
+    dup_handle, make_pipe_id, make_pipe_name, move_handle_to_process, OsIpcReceiver, OsIpcSender,
+    WinHandle, CURRENT_PROCESS_HANDLE,
 };
 
 pub use super::large_send::{
@@ -620,6 +620,43 @@ impl From<OsIpcSender> for OwnedHandle {
 impl From<OwnedHandle> for OsIpcSender {
     fn from(handle: OwnedHandle) -> OsIpcSender {
         OsIpcSender::from_handle(WinHandle::new(HANDLE(handle.into_raw_handle())))
+    }
+}
+
+/// The receiving end as a handle, for a child to inherit: the end of a channel that the first
+/// process made, on which the child is to hear from it. The handle is not inheritable as it
+/// comes.
+///
+/// A read that waits for bytes is given up first, as it is when a receiving end travels in a
+/// message. A receiving end that has taken bytes out of its pipe and has not handed them on as
+/// a message cannot become a handle, because those bytes would stay behind: that is an error,
+/// and the receiving end is closed with it.
+impl TryFrom<OsIpcReceiver> for OwnedHandle {
+    type Error = io::Error;
+
+    fn try_from(receiver: OsIpcReceiver) -> io::Result<OwnedHandle> {
+        if !receiver.prepare_for_transfer().map_err(io::Error::from)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the receiving end holds bytes that it has read and not yet handed on",
+            ));
+        }
+        let mut reader = receiver.reader.into_inner();
+        if !reader.handle.is_valid() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the receiving end has no handle: it was moved elsewhere",
+            ));
+        }
+        // SAFETY: the reader owned the handle, and gives it up here.
+        Ok(unsafe { OwnedHandle::from_raw_handle(reader.handle.take_raw().0) })
+    }
+}
+
+/// A receiving end from the handle that its process inherited.
+impl From<OwnedHandle> for OsIpcReceiver {
+    fn from(handle: OwnedHandle) -> OsIpcReceiver {
+        OsIpcReceiver::from_handle(WinHandle::new(HANDLE(handle.into_raw_handle())))
     }
 }
 
