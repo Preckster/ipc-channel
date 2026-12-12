@@ -40,8 +40,15 @@
 //! processes, with the handles it got when it started its children, and nothing in this crate
 //! calls `OpenProcess`.
 //!
+//! A child also asks the first process for every **channel** that it wants. ipc-channel makes a
+//! channel by making a pipe with a name and opening it by that name, and a process that is
+//! locked down may do neither. So a child asks over its control pipe; the first process makes
+//! the pipe, moves both of its ends into the child, and keeps neither. See
+//! `channel_from_the_first_process`.
+//!
 //! What this costs: one exchange on the control pipe for each message with handles that a child
-//! sends, and one for each that it receives; nothing but a table look-up in the first process.
+//! sends, one for each that it receives, and one for each channel that it makes; nothing but a
+//! table look-up in the first process.
 //!
 //! What it does not do:
 //!
@@ -54,6 +61,11 @@
 //!   it holds for a child.
 //! * Two processes that are not a first process and its child cannot pass handles to each other:
 //!   the tickets of one mean nothing to the other, and the receiver gets an error.
+//! * Nothing limits how many channels a child asks for, beyond how many it may ask for at once.
+//!   Both ends of each go into the child, so the handles are the child's own; the pipes are
+//!   objects that the first process made.
+//! * A child that makes a one-shot server, or a control pipe for a child of its own, still makes
+//!   a pipe with a name. Only a channel is asked for.
 
 use std::collections::HashMap;
 use std::io;
@@ -61,7 +73,7 @@ use std::mem;
 use std::os::windows::io::{
     AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
 
@@ -83,8 +95,8 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::PROCESS_DUP_HANDLE;
 
 use super::{
-    dup_handle, make_pipe_id, make_pipe_name, move_handle_to_process, OsIpcReceiver, OsIpcSender,
-    WinHandle, CURRENT_PROCESS_HANDLE,
+    dup_handle, large_send, make_pipe_id, make_pipe_name, move_handle_to_process, OsIpcReceiver,
+    OsIpcSender, WinHandle, CURRENT_PROCESS_HANDLE,
 };
 
 pub use super::large_send::{
@@ -142,6 +154,26 @@ const NO_HANDLE: u64 = u64::MAX;
 
 const OP_DEPOSIT: u8 = 1;
 const OP_REDEEM: u8 = 2;
+const OP_CHANNELS: u8 = 3;
+
+/// The kinds of channel that a child asks for, one byte for each channel of a request: the
+/// channel of `ipc::channel()`, and the channel for the data of one large message, whose
+/// sending end is opened for writes that can be given up (see `large_send`).
+const CHANNEL_PLAIN: u8 = 0;
+const CHANNEL_FOR_A_LARGE_MESSAGE: u8 = 1;
+
+/// The most channels in one request. A child asks for one at a time; the number is here so
+/// that a request cannot ask for more than this.
+const MAX_CHANNELS_AT_ONCE: usize = 64;
+
+/// Channels that this process made itself: a pipe with a name, opened by that name.
+static MADE_HERE: AtomicU64 = AtomicU64::new(0);
+
+/// Channels that this process, a child, asked the first process for.
+static ASKED_FOR: AtomicU64 = AtomicU64::new(0);
+
+/// Channels that this process, a first process, made for its children and moved into them.
+static MADE_FOR_CHILDREN: AtomicU64 = AtomicU64::new(0);
 const ANSWER_DONE: u8 = 0;
 const ANSWER_FAILED: u8 = 1;
 
@@ -335,6 +367,28 @@ impl ControlPipe {
             .collect())
     }
 
+    /// Ask for one channel of `kind`, and get its two ends as handles of this process: the
+    /// sending end, then the receiving end.
+    fn channel(&mut self, kind: u8) -> Result<(WinHandle, WinHandle), WinError> {
+        let answer = self.exchange(OP_CHANNELS, 1, &[kind])?;
+        if answer.len() != 16 {
+            return Err(error(
+                ERROR_BAD_LENGTH,
+                "the answer to a request for a channel",
+            ));
+        }
+        let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
+        let (sending, receiving) = (number(&answer[..8]), number(&answer[8..]));
+        if !is_plausible_handle(sending) || !is_plausible_handle(receiving) || sending == receiving
+        {
+            return Err(error(
+                ERROR_INVALID_DATA,
+                "the answer to a request for a channel names no two handles",
+            ));
+        }
+        Ok((handle_from_number(sending), handle_from_number(receiving)))
+    }
+
     /// One request and its answer. The caller holds the lock, so requests do not mix.
     fn exchange(&mut self, op: u8, count: usize, items: &[u8]) -> Result<Vec<u8>, WinError> {
         if count > MAX_HANDLES {
@@ -483,6 +537,19 @@ fn answer_request(request: &[u8], process: &WinHandle) -> Option<Vec<u8>> {
                     .collect()
             })
         },
+        OP_CHANNELS
+            if items.len() == count
+                && items
+                    .iter()
+                    .all(|&kind| kind == CHANNEL_PLAIN || kind == CHANNEL_FOR_A_LARGE_MESSAGE) =>
+        {
+            channels_for_child(items, process).map(|numbers| {
+                numbers
+                    .iter()
+                    .flat_map(|number| number.to_le_bytes())
+                    .collect()
+            })
+        },
         _ => return None,
     };
     Some(match result {
@@ -545,6 +612,99 @@ fn redeem_for_child(tickets: &[Ticket], process: &WinHandle) -> Result<Vec<u64>,
         moved.take_raw();
     }
     Ok(numbers)
+}
+
+/// Make one channel for each of `kinds` and move both of its ends into a child. The answer is
+/// two numbers for each channel: those of its sending end and of its receiving end in the child.
+///
+/// This process keeps no handle to either end: each is moved, which closes it here whether or
+/// not the child still exists to get it. So a channel that a child asked for closes when the
+/// last process that holds an end of it lets go, as one that the child had made itself would,
+/// and whoever is at its other end sees that.
+fn channels_for_child(kinds: &[u8], process: &WinHandle) -> Result<Vec<u64>, WinError> {
+    if kinds.len() > MAX_CHANNELS_AT_ONCE {
+        return Err(error(ERROR_BAD_LENGTH, "too many channels in one request"));
+    }
+    let mut numbers = Vec::with_capacity(kinds.len() * 2);
+    for &kind in kinds {
+        let (mut sender, receiver) = if kind == CHANNEL_FOR_A_LARGE_MESSAGE {
+            large_send::channel()?
+        } else {
+            super::channel()?
+        };
+        let sending = sender.handle.take();
+        // The receiving end is new: it has read nothing, and no read waits on it.
+        let receiving = receiver.reader.into_inner().handle.take();
+        for handle in [sending, receiving] {
+            let mut moved = move_handle_to_process(handle, process)?;
+            numbers.push(handle_to_number(&moved));
+            // The number is the child's, not this process's: there is nothing to close here.
+            moved.take_raw();
+        }
+        MADE_FOR_CHILDREN.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(numbers)
+}
+
+/// A channel for this process, if it is a child: the first process makes it, and both ends are
+/// handles of this process when this returns. `for_a_large_message` asks for the channel that
+/// carries the data of one large message. In a first process this returns `None`, and the
+/// caller makes the channel itself.
+///
+/// ipc-channel makes a channel by making a pipe with a name and opening it by that name. A
+/// process under a token that may open nothing by name can do neither, so a child makes no
+/// channel itself: it asks over its control pipe, as it does for the handles of a message.
+/// Every channel is asked for, also where the child's token would allow the name, so that there
+/// is one way and it is the one that is tested.
+///
+/// Either way the channel is counted (see [`channel_counts`]).
+pub(super) fn channel_from_the_first_process(
+    for_a_large_message: bool,
+) -> Option<Result<(OsIpcSender, OsIpcReceiver), WinError>> {
+    let Some(control) = CONTROL.get() else {
+        MADE_HERE.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    ASKED_FOR.fetch_add(1, Ordering::Relaxed);
+    let kind = if for_a_large_message {
+        CHANNEL_FOR_A_LARGE_MESSAGE
+    } else {
+        CHANNEL_PLAIN
+    };
+    let mut control = control
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Some(control.channel(kind).map(|(sending, receiving)| {
+        (
+            OsIpcSender::from_handle(sending),
+            OsIpcReceiver::from_handle(receiving),
+        )
+    }))
+}
+
+/// How many channels this process has made, and how. See [`channel_counts`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChannelCounts {
+    /// Channels that this process made itself, each a pipe with a name that it opened by that
+    /// name. A first process makes all of its channels so, and those that it makes for its
+    /// children are among them. In a child this stays 0.
+    pub made_here: u64,
+    /// Channels that this process, a child, asked the first process for, whether or not it
+    /// got them. In a first process this stays 0.
+    pub asked_of_the_first_process: u64,
+    /// Channels that this process, a first process, made for its children and moved into them.
+    pub made_for_children: u64,
+}
+
+/// How many channels this process has made since it started, and how: itself, by asking the
+/// first process, and for its children. A channel for the data of a large message counts as
+/// one. A one-shot server and a control pipe are no channels and are not counted.
+pub fn channel_counts() -> ChannelCounts {
+    ChannelCounts {
+        made_here: MADE_HERE.load(Ordering::Relaxed),
+        asked_of_the_first_process: ASKED_FOR.load(Ordering::Relaxed),
+        made_for_children: MADE_FOR_CHILDREN.load(Ordering::Relaxed),
+    }
 }
 
 /// Write one request or answer: its length, then its bytes.
@@ -693,12 +853,27 @@ pub(super) mod testing {
                 .collect())
         }
 
+        /// Ask for one channel of each of `kinds`, and get the numbers of the two ends of
+        /// each: the sending end, then the receiving end.
+        pub(crate) fn channels(&mut self, kinds: &[u8]) -> Result<Vec<u64>, WinError> {
+            let answer = self.0.exchange(OP_CHANNELS, kinds.len(), kinds)?;
+            Ok(answer
+                .chunks_exact(8)
+                .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+                .collect())
+        }
+
         /// Send bytes that are not a request, and say whether the first process still answers.
         pub(crate) fn send_raw(&mut self, bytes: &[u8]) -> Result<Vec<u8>, WinError> {
             write_frame(&self.0.pipe, bytes)?;
             read_frame(&self.0.pipe)
         }
     }
+
+    /// The two kinds of channel that a child asks for, and the most in one request.
+    pub(crate) const PLAIN: u8 = CHANNEL_PLAIN;
+    pub(crate) const FOR_A_LARGE_MESSAGE: u8 = CHANNEL_FOR_A_LARGE_MESSAGE;
+    pub(crate) const MOST_AT_ONCE: usize = MAX_CHANNELS_AT_ONCE;
 
     /// The child end of a link, taken out of it for a [`Client`] of this same process.
     pub(crate) fn duplicate_child_end(link: &ChildLink) -> OwnedHandle {

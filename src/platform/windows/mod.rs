@@ -134,6 +134,9 @@ const MAX_FRAGMENT_SIZE: usize = 64 * 1024;
 const PIPE_BUFFER_SIZE: usize = MAX_FRAGMENT_SIZE + 4 * 1024;
 
 pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), WinError> {
+    if let Some(ends) = broker::channel_from_the_first_process(false) {
+        return ends;
+    }
     let pipe_id = make_pipe_id();
     let pipe_name = make_pipe_name(&pipe_id);
 
