@@ -113,6 +113,10 @@ pub fn large_send_limit() -> Option<Duration> {
 /// A channel for the data of one large message. It is `super::channel`, except that the sending
 /// end is opened for overlapped writes, which [`write`] needs in order to give a write up.
 pub(super) fn channel() -> Result<(OsIpcSender, OsIpcReceiver), WinError> {
+    // A child asks the first process for this channel, as for every other.
+    if let Some(ends) = broker::channel_from_the_first_process(true) {
+        return ends;
+    }
     let pipe_name = make_pipe_name(&make_pipe_id());
     let receiver = OsIpcReceiver::new_named(&pipe_name)?;
     let sender = unsafe {

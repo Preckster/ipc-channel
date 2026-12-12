@@ -38,6 +38,9 @@ use crate::test::{get_channel_name_arg, spawn_server, spawn_server_inheriting};
 /// would hold up the whole run.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+#[path = "child_channel_tests.rs"]
+mod child_channel;
+
 /// An object to have a handle to. Any kind will do: the table does not look at it.
 fn new_event() -> WinHandle {
     WinHandle::new(unsafe { CreateEventA(None, false, false, None) }.expect("an event"))
