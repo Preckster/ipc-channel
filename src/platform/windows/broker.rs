@@ -52,16 +52,20 @@
 //!
 //! What it does not do:
 //!
-//! * A handle whose message is never received stays in the table: one that a child deposited
-//!   until [`GRACE_AFTER_A_CHILD`] after that child has ended, and one that the first process
-//!   deposited itself until the first process ends. A sending end among them keeps its channel
-//!   open for as long. (In 0.23.1 such handles stayed in the process that had made the pipe.) A
-//!   message that could not be sent is not one of these: its sender takes its handles back, and
-//!   so does the sender of a large message that finds its receiver gone while it waits (see
-//!   `large_send`).
+//! * A handle whose message is never received stays in the table: one that a child deposited, or
+//!   that the first process sent to a child, until [`GRACE_AFTER_A_CHILD`] after that child has
+//!   ended, and one that the first process sent to itself until the first process ends. A
+//!   sending end among them keeps its channel open for as long. (In 0.23.1 such handles stayed
+//!   in the process that had made the pipe.) A message that could not be sent is not one of
+//!   these: its sender takes its handles back, and so does the sender of a large message that
+//!   finds its receiver gone while it waits (see `large_send`).
 //! * The first process does not look at what kind of object a child deposits. It does count
 //!   them: it holds at most [`MOST_IN_TRANSIT_FOR_A_CHILD`] at once that one child has deposited
-//!   and nobody has redeemed, and a deposit that would pass that is refused whole.
+//!   and nobody has redeemed, and a deposit that would pass that is refused whole. How much
+//!   memory is behind them it does not know.
+//! * What the first process sends to one child is counted too, in handles
+//!   ([`MOST_IN_TRANSIT_TO_A_CHILD`]) and in bytes of shared memory
+//!   ([`MOST_SHARED_IN_TRANSIT_TO_A_CHILD`]). `End` says how it knows the child.
 //! * Two processes that are not a first process and its child cannot pass handles to each other:
 //!   the tickets of one mean nothing to the other, and the receiver gets an error.
 //! * Nothing limits how many channels a child asks for, beyond how many it may ask for at once.
@@ -77,7 +81,7 @@ use std::os::windows::io::{
     AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -85,20 +89,23 @@ use uuid::Uuid;
 use windows::core::{Error as WinError, PCSTR};
 use windows::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, ERROR_BAD_LENGTH,
-    ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA,
-    ERROR_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
+    ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_IO_INCOMPLETE,
+    ERROR_IO_PENDING, ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileA, GetFileType, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE,
-    FILE_TYPE_PIPE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_MODE, FILE_TYPE_PIPE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    CreateNamedPipeA, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    CreateNamedPipeA, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE,
 };
 use windows::Win32::System::Threading::{
-    WaitForSingleObject, INFINITE, PROCESS_DUP_HANDLE, PROCESS_SYNCHRONIZE,
+    CreateEventA, WaitForSingleObject, INFINITE, PROCESS_DUP_HANDLE, PROCESS_SYNCHRONIZE,
 };
+use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
 use super::{
     dup_handle, large_send, make_pipe_id, make_pipe_name, move_handle_to_process, OsIpcReceiver,
@@ -120,15 +127,23 @@ pub(super) const NO_TICKET: Ticket = [0; 16];
 pub(super) enum Transfer<'a> {
     /// The handle goes with the message: a sending or a receiving end.
     Move(WinHandle),
-    /// The sender keeps its handle and the receiver gets one of its own: shared memory.
-    Copy(&'a WinHandle),
+    /// The sender keeps its handle and the receiver gets one of its own: shared memory, and how
+    /// many bytes of it there are.
+    Copy(&'a WinHandle, u64),
 }
 
 impl Transfer<'_> {
     fn handle(&self) -> &WinHandle {
         match self {
             Transfer::Move(handle) => handle,
-            Transfer::Copy(handle) => handle,
+            Transfer::Copy(handle, _) => handle,
+        }
+    }
+
+    fn shared_bytes(&self) -> u64 {
+        match self {
+            Transfer::Move(_) => 0,
+            Transfer::Copy(_, bytes) => *bytes,
         }
     }
 }
@@ -149,25 +164,87 @@ impl Transfer<'_> {
 /// too, or it could stop that child from sending handles to anyone.
 pub const MOST_IN_TRANSIT_FOR_A_CHILD: usize = MAX_HANDLES;
 
+/// The most handles that the first process holds at once that it has itself sent to one child and
+/// the child has not redeemed. Beyond it the `send` fails with `ERROR_NOT_ENOUGH_QUOTA`, and
+/// nothing of the message is kept.
+///
+/// Such a handle lies in the first process until the child asks for it, and a child that has been
+/// taken over can read its messages and ask for nothing. Sent to a child is what goes through a
+/// sending end that the child gave this process, or through a channel whose receiving end this
+/// process gave the child.
+pub const MOST_IN_TRANSIT_TO_A_CHILD: usize = MAX_HANDLES;
+
+/// The most bytes of shared memory behind those handles. The memory lives for as long as the
+/// first process holds a handle to it, so without this bound the number of handles would let a
+/// child keep any amount of it.
+///
+/// A message is refused if it would pass the bound, unless no shared memory waits for the child:
+/// one large region alone always goes through, up to what one message may bring.
+pub const MOST_SHARED_IN_TRANSIT_TO_A_CHILD: u64 = 512 * 1024 * 1024;
+
 /// How long the handles that a child deposited can still be redeemed after the child has ended:
-/// for the messages that it sent just before. Then the first process closes those that are left.
-/// Otherwise each child that ends could leave [`MOST_IN_TRANSIT_FOR_A_CHILD`] handles behind, and
-/// the next one would begin at none.
+/// for the messages that it sent just before. Then the first process closes those that are left,
+/// and those that it had sent to the child. Otherwise each child that ends could leave
+/// [`MOST_IN_TRANSIT_FOR_A_CHILD`] handles behind, and the next one would begin at none.
 pub const GRACE_AFTER_A_CHILD: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 
-/// The place of one handle among those that a child may have in the table, given back when this
-/// is dropped.
-struct Place(Arc<AtomicUsize>);
+/// What the first process holds in its table for one child, in both directions.
+#[derive(Debug, Default)]
+struct Account {
+    /// How many handles the child has deposited that are still there.
+    from_child: AtomicUsize,
+    /// What the first process has sent to the child that is still there.
+    to_child: Mutex<Waiting>,
+    /// Set when the child has ended and what was left has been closed. From then on nothing is
+    /// deposited for the child. Only read and written with the lock on the table.
+    closed: AtomicBool,
+}
 
-impl Drop for Place {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+#[derive(Debug, Default)]
+struct Waiting {
+    handles: usize,
+    shared_bytes: u64,
+}
+
+impl Account {
+    fn to_child(&self) -> MutexGuard<'_, Waiting> {
+        self.to_child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
-/// `count` places for a child that has `taken` of them, or an error if it may not have so many.
+/// The place of one handle among those that the table may hold for a child, given back when this
+/// is dropped.
+struct Place {
+    account: Arc<Account>,
+    way: Way,
+}
+
+enum Way {
+    FromChild,
+    ToChild { shared_bytes: u64 },
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        match self.way {
+            Way::FromChild => {
+                self.account.from_child.fetch_sub(1, Ordering::SeqCst);
+            },
+            Way::ToChild { shared_bytes } => {
+                let mut waiting = self.account.to_child();
+                waiting.handles -= 1;
+                waiting.shared_bytes -= shared_bytes;
+            },
+        }
+    }
+}
+
+/// `count` places for handles that a child deposits, or an error if it may not have so many.
 /// Only the thread that serves the child takes places for it, so none are taken in between.
-fn take_places(taken: &Arc<AtomicUsize>, count: usize) -> Result<Vec<Place>, WinError> {
+fn take_places(account: &Arc<Account>, count: usize) -> Result<Vec<Place>, WinError> {
+    let taken = &account.from_child;
     if taken.load(Ordering::SeqCst).saturating_add(count) > MOST_IN_TRANSIT_FOR_A_CHILD {
         return Err(error(
             ERROR_NOT_ENOUGH_QUOTA,
@@ -175,14 +252,113 @@ fn take_places(taken: &Arc<AtomicUsize>, count: usize) -> Result<Vec<Place>, Win
         ));
     }
     taken.fetch_add(count, Ordering::SeqCst);
-    Ok((0..count).map(|_| Place(Arc::clone(taken))).collect())
+    Ok((0..count)
+        .map(|_| Place {
+            account: Arc::clone(account),
+            way: Way::FromChild,
+        })
+        .collect())
 }
 
-/// A handle in the table, and its place if a child deposited it.
+/// A place for each handle of a message to a child, given how many bytes of shared memory are
+/// behind each, or an error if so much may not wait for the child. Any thread may send to it.
+fn take_places_to_child(
+    account: &Arc<Account>,
+    shared_bytes: &[u64],
+) -> Result<Vec<Place>, WinError> {
+    let of_the_message = shared_bytes
+        .iter()
+        .fold(0u64, |sum, &bytes| sum.saturating_add(bytes));
+    let mut waiting = account.to_child();
+    let handles = waiting.handles.saturating_add(shared_bytes.len());
+    let bytes = waiting.shared_bytes.saturating_add(of_the_message);
+    let too_much_memory = of_the_message != 0
+        && waiting.shared_bytes != 0
+        && bytes > MOST_SHARED_IN_TRANSIT_TO_A_CHILD;
+    if handles > MOST_IN_TRANSIT_TO_A_CHILD || too_much_memory {
+        return Err(error(
+            ERROR_NOT_ENOUGH_QUOTA,
+            "the child has not taken the handles of too many messages",
+        ));
+    }
+    waiting.handles = handles;
+    waiting.shared_bytes = bytes;
+    Ok(shared_bytes
+        .iter()
+        .map(|&shared_bytes| Place {
+            account: Arc::clone(account),
+            way: Way::ToChild { shared_bytes },
+        })
+        .collect())
+}
+
+/// What a first process knows about an end of a channel that it holds: which child is on the
+/// account for what this process sends through the channel. A copy of the end knows it too.
+///
+/// * **A child gave this process the sending end** (or any other handle): that child. It named
+///   the place where the messages go, whoever reads there.
+/// * **This process made the channel:** the child that got its receiving end, from the moment
+///   that end is on its way there. Until then nobody: what is sent earlier is not counted, but
+///   it is closed with the rest when that child has ended. (It is no more than the messages
+///   that fit into the buffer of the pipe.) An end that a child inherits is named with
+///   [`ChildLink::reads_from`].
+///
+/// The first child counts. When it passes a receiving end on to another child, what is sent stays
+/// on its account, and is closed when it ends.
+#[derive(Clone, Debug)]
+pub(super) struct End {
+    reader: Arc<OnceLock<Arc<Account>>>,
+    /// Whether this is the receiving end, which takes the messages with it when it moves.
+    receiving: bool,
+}
+
+impl End {
+    fn given_by(child: &Arc<Account>) -> End {
+        End {
+            reader: Arc::new(OnceLock::from(Arc::clone(child))),
+            receiving: false,
+        }
+    }
+
+    fn moves_to(&self, child: &Arc<Account>) {
+        if self.receiving {
+            let _ = self.reader.set(Arc::clone(child));
+        }
+    }
+}
+
+/// Let the two ends of a channel that this process has made know of each other: see [`End`].
+pub(super) fn know_both_ends(sending: &mut WinHandle, receiving: &mut WinHandle) {
+    let reader = Arc::new(OnceLock::new());
+    sending.end = Some(End {
+        reader: Arc::clone(&reader),
+        receiving: false,
+    });
+    receiving.end = Some(End {
+        reader,
+        receiving: true,
+    });
+}
+
+/// A handle in the table.
 struct Deposited {
     handle: WinHandle,
-    /// Given back when the entry is dropped. It also says which child deposited the handle.
+    /// Given back when the entry is dropped. There is none for what this process sends to itself.
     place: Option<Place>,
+    /// The sending end that the message goes through, if this process sends it.
+    through: Option<End>,
+}
+
+impl Deposited {
+    /// Whether this is on the account of `child`: from it, or on its way to it.
+    fn is_of(&self, child: &Arc<Account>) -> bool {
+        let reader = self.through.as_ref().and_then(|end| end.reader.get());
+        let place = self.place.as_ref().map(|place| &place.account);
+        [reader, place]
+            .into_iter()
+            .flatten()
+            .any(|account| Arc::ptr_eq(account, child))
+    }
 }
 
 /// The handles that the first process holds for messages that are on their way.
@@ -269,7 +445,12 @@ fn is_plausible_handle(number: u64) -> bool {
 /// Hand over the handles of a message that is about to be sent, and get one ticket for each, in
 /// the same order. Either all of them are deposited or none is. The handles that were moved are
 /// closed in this process when this returns.
-pub(super) fn deposit(transfers: Vec<Transfer<'_>>) -> Result<Vec<Ticket>, WinError> {
+///
+/// `through` is what this process knows about the sending end that the message goes through.
+pub(super) fn deposit(
+    transfers: Vec<Transfer<'_>>,
+    through: Option<&End>,
+) -> Result<Vec<Ticket>, WinError> {
     if transfers.is_empty() {
         return Ok(Vec::new());
     }
@@ -287,31 +468,59 @@ pub(super) fn deposit(transfers: Vec<Transfer<'_>>) -> Result<Vec<Ticket>, WinEr
     }
 
     USED_OWN_TABLE.store(true, Ordering::SeqCst);
-    let mut handles = Vec::with_capacity(transfers.len());
-    for transfer in transfers {
-        handles.push(match transfer {
-            Transfer::Move(handle) => handle,
-            Transfer::Copy(handle) => dup_handle(handle)?,
+    // Before anything is copied, as for a child's own deposits.
+    let places: Vec<Option<Place>> = match through.and_then(|end| end.reader.get()) {
+        Some(child) => {
+            let shared_bytes: Vec<u64> = transfers.iter().map(Transfer::shared_bytes).collect();
+            take_places_to_child(child, &shared_bytes)?
+                .into_iter()
+                .map(Some)
+                .collect()
+        },
+        None => transfers.iter().map(|_| None).collect(),
+    };
+    let mut deposited = Vec::with_capacity(transfers.len());
+    for (transfer, place) in transfers.into_iter().zip(places) {
+        deposited.push(Deposited {
+            handle: match transfer {
+                Transfer::Move(handle) => handle,
+                Transfer::Copy(handle, _) => dup_handle(handle)?,
+            },
+            place,
+            through: through.cloned(),
         });
     }
-    let deposited = handles.into_iter().map(|handle| Deposited {
-        handle,
-        place: None,
-    });
-    Ok(deposit_in_table(deposited))
+    deposit_in_table(deposited, through)
 }
 
-fn deposit_in_table(deposited: impl Iterator<Item = Deposited>) -> Vec<Ticket> {
+/// Put a message's handles into the table. `through` is as in [`deposit`], and `None` for a
+/// message that a child sends.
+fn deposit_in_table(
+    deposited: Vec<Deposited>,
+    through: Option<&End>,
+) -> Result<Vec<Ticket>, WinError> {
     let mut table = TABLE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    deposited
+    if let Some(child) = through.and_then(|end| end.reader.get()) {
+        // Nobody would close them any more: the child's have been swept.
+        if child.closed.load(Ordering::SeqCst) {
+            return Err(error(ERROR_BROKEN_PIPE, "the child has ended"));
+        }
+        for entry in &deposited {
+            if let Some(end) = &entry.handle.end {
+                end.moves_to(child);
+            }
+        }
+    }
+    Ok(deposited
+        .into_iter()
         .map(|entry| {
             let ticket = new_ticket();
             table.insert(ticket, entry);
             ticket
         })
-        .collect()
+        .collect())
 }
 
 /// Take the handles of `tickets` out of the table. A ticket that is not there (it was never
@@ -343,27 +552,38 @@ fn remove_from_table(tickets: &[Ticket]) -> Vec<Deposited> {
         .collect()
 }
 
-/// Close the handles that a child left in the table, once [`GRACE_AFTER_A_CHILD`] has passed.
-/// `in_transit` is that child's count, by which its entries are known. The child has ended, so
-/// it adds none in the meantime.
-fn sweep_after_the_grace_period(in_transit: &Arc<AtomicUsize>) {
-    if in_transit.load(Ordering::SeqCst) == 0 {
-        return;
-    }
+/// Close the handles that are in the table on the account of a child that has ended, once
+/// [`GRACE_AFTER_A_CHILD`] has passed. In the same step the account is closed: whoever still
+/// sends to the child gets an error, so nothing is left behind afterwards either.
+fn close_after_the_grace_period(child: &Arc<Account>) {
     thread::sleep(GRACE_AFTER_A_CHILD);
-    let left: Vec<Ticket> = TABLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .filter(|(_, deposited)| {
-            deposited
-                .place
-                .as_ref()
-                .is_some_and(|place| Arc::ptr_eq(&place.0, in_transit))
-        })
-        .map(|(ticket, _)| *ticket)
-        .collect();
-    drop(remove_from_table(&left));
+    let mut left: Vec<Deposited> = Vec::new();
+    {
+        let mut table = TABLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        child.closed.store(true, Ordering::SeqCst);
+        loop {
+            let tickets: Vec<Ticket> = table
+                .iter()
+                .filter(|(_, deposited)| deposited.is_of(child))
+                .map(|(ticket, _)| *ticket)
+                .collect();
+            if tickets.is_empty() {
+                break;
+            }
+            for entry in tickets.iter().filter_map(|ticket| table.remove(ticket)) {
+                // A receiving end that is closed here takes along what waits in its channel,
+                // which the next round finds.
+                if let Some(end) = &entry.handle.end {
+                    end.moves_to(child);
+                }
+                left.push(entry);
+            }
+        }
+    }
+    // Without the lock on the table.
+    drop(left);
 }
 
 /// Exchange the tickets of a message that has been received for handles of this process, in the
@@ -411,14 +631,13 @@ pub fn enter_child(control: OwnedHandle) -> io::Result<()> {
             "this process has already passed handles as a first process",
         ));
     }
-    CONTROL
-        .set(Mutex::new(ControlPipe { pipe: control }))
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "this process is a child already",
-            )
-        })
+    let pipe = FramePipe::new(control)?;
+    CONTROL.set(Mutex::new(ControlPipe { pipe })).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "this process is a child already",
+        )
+    })
 }
 
 /// Whether [`enter_child`] has made this process a child.
@@ -428,7 +647,7 @@ pub fn is_child() -> bool {
 
 /// A child's end of its control pipe.
 struct ControlPipe {
-    pipe: WinHandle,
+    pipe: FramePipe,
 }
 
 impl ControlPipe {
@@ -489,9 +708,9 @@ impl ControlPipe {
         request.push(op);
         request.extend_from_slice(&(count as u32).to_le_bytes());
         request.extend_from_slice(items);
-        write_frame(&self.pipe, &request)?;
+        self.pipe.write_frame(&request)?;
 
-        let mut answer = read_frame(&self.pipe)?;
+        let mut answer = self.pipe.read_frame()?;
         match answer.first() {
             Some(&ANSWER_DONE) => {
                 answer.remove(0);
@@ -516,6 +735,7 @@ impl ControlPipe {
 pub struct ChildLink {
     server: WinHandle,
     child_end: OwnedHandle,
+    account: Arc<Account>,
 }
 
 impl ChildLink {
@@ -523,11 +743,13 @@ impl ChildLink {
         let pipe_name = make_pipe_name(&make_pipe_id());
         let name = PCSTR::from_raw(pipe_name.as_ptr() as *const u8);
         // Both ends are made here, by this process, so that no other process ever looks the
-        // pipe up by its name: it has one instance, and that one is connected at once.
+        // pipe up by its name: it has one instance, and that one is connected at once. This
+        // process's end is opened for overlapped reads and writes: on another, Windows would let
+        // `DisconnectNamedPipe` wait until the read that is under way has ended.
         let server = unsafe {
             CreateNamedPipeA(
                 name,
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 CONTROL_BUFFER_SIZE,
@@ -550,7 +772,28 @@ impl ChildLink {
         }?;
         // SAFETY: the handle was just made, is valid, and has no other owner.
         let child_end = unsafe { OwnedHandle::from_raw_handle(child_end.0) };
-        Ok(ChildLink { server, child_end })
+        Ok(ChildLink {
+            server,
+            child_end,
+            account: Arc::default(),
+        })
+    }
+
+    /// Say that the child reads what this process sends through `sender`: for the first channel
+    /// on which it is told things, whose receiving end it inherits. (A receiving end that goes to
+    /// the child in a message needs no such word.) From then on the handles that are sent through
+    /// `sender`, and through every copy of it, are counted for the child
+    /// ([`MOST_IN_TRANSIT_TO_A_CHILD`]) and closed when it has ended.
+    ///
+    /// `sender` must be an end of a channel that this process has made. Returns whether what it
+    /// sends is on the account of this child now: not if it is an end of another kind, or if
+    /// another child reads there.
+    #[must_use]
+    pub fn reads_from(&self, sender: &OsIpcSender) -> bool {
+        sender.handle.end.as_ref().is_some_and(|end| {
+            let child = end.reader.get_or_init(|| Arc::clone(&self.account));
+            Arc::ptr_eq(child, &self.account)
+        })
     }
 
     /// The end of the control pipe that the child is to inherit. It is not inheritable as it
@@ -560,7 +803,7 @@ impl ChildLink {
     }
 
     /// Start to serve the child, on a thread of its own that ends when the child does. A second
-    /// thread waits for the end of the child's process.
+    /// thread waits for the end of the child's process, and then disconnects the control pipe.
     ///
     /// `process` is the child's process handle, as the call that started the child returned it.
     /// A handle of its own with the rights to duplicate handles and to wait for the process, and
@@ -568,9 +811,15 @@ impl ChildLink {
     /// closed.
     ///
     /// [`GRACE_AFTER_A_CHILD`] after the child has ended, or after it has closed its end of the
-    /// control pipe, the handles that it deposited and nobody has redeemed are closed.
+    /// control pipe, the handles that it deposited and nobody has redeemed are closed, and those
+    /// that were sent to it and that it has not redeemed.
     pub fn serve(self, process: BorrowedHandle<'_>) -> io::Result<()> {
-        let ChildLink { server, child_end } = self;
+        let ChildLink {
+            server,
+            child_end,
+            account,
+        } = self;
+        let server = Arc::new(FramePipe::new(server)?);
         let mut for_duplicating = INVALID_HANDLE_VALUE;
         unsafe {
             DuplicateHandle(
@@ -584,51 +833,57 @@ impl ChildLink {
             )
         }?;
         let process = Arc::new(WinHandle::new(for_duplicating));
-        let in_transit = Arc::new(AtomicUsize::new(0));
         // With this copy closed, the pipe breaks when the child ends, and the thread with it.
         drop(child_end);
 
         // Unless another process has the child's end by then: a child can deposit that handle
-        // like any other, and then its pipe outlives it. So the end of the process counts too.
-        let (ending, its_in_transit) = (Arc::clone(&process), Arc::clone(&in_transit));
+        // like any other, and then its pipe outlives it. So when the process has ended, the pipe
+        // is disconnected: the thread below ends, and whoever has the child's end is cut off.
+        // (Weak, so that a pipe that broke earlier is closed at once.)
+        let (ending, its_pipe) = (Arc::clone(&process), Arc::downgrade(&server));
         thread::Builder::new()
-            .name("IpcHandleSweeper".to_owned())
+            .name("IpcChildWaiter".to_owned())
+            .stack_size(64 * 1024)
             .spawn(move || {
-                unsafe { WaitForSingleObject(ending.as_raw(), INFINITE) };
-                drop(ending);
-                sweep_after_the_grace_period(&its_in_transit);
+                if wait_for_the_end(&ending) {
+                    if let Some(pipe) = its_pipe.upgrade() {
+                        pipe.disconnect();
+                    }
+                }
             })?;
         thread::Builder::new()
             .name("IpcHandleBroker".to_owned())
             .spawn(move || {
-                serve_child(&server, &process, &in_transit);
+                serve_child(&server, &process, &account);
                 drop((server, process));
-                sweep_after_the_grace_period(&in_transit);
+                close_after_the_grace_period(&account);
             })?;
         Ok(())
     }
 }
 
-/// Answer a child's requests until its control pipe breaks, which is when nobody has the child's
-/// end any more, or until it sends something that is not a request. `in_transit` counts what the
-/// child has in the table.
-fn serve_child(pipe: &WinHandle, process: &WinHandle, in_transit: &Arc<AtomicUsize>) {
-    while let Ok(request) = read_frame(pipe) {
-        let Some(answer) = answer_request(&request, process, in_transit) else {
+/// Wait until `process` has ended. `false` if the wait itself failed, which says nothing about
+/// the process.
+fn wait_for_the_end(process: &WinHandle) -> bool {
+    unsafe { WaitForSingleObject(process.as_raw(), INFINITE) == WAIT_OBJECT_0 }
+}
+
+/// Answer a child's requests until its control pipe breaks or is disconnected, which is when the
+/// child has ended or nobody has its end any more, or until it sends something that is not a
+/// request. `account` counts what the child has in the table.
+fn serve_child(pipe: &FramePipe, process: &WinHandle, account: &Arc<Account>) {
+    while let Ok(request) = pipe.read_frame() {
+        let Some(answer) = answer_request(&request, process, account) else {
             break;
         };
-        if write_frame(pipe, &answer).is_err() {
+        if pipe.write_frame(&answer).is_err() {
             break;
         }
     }
 }
 
 /// The answer to one request of a child, or `None` if it was not a request.
-fn answer_request(
-    request: &[u8],
-    process: &WinHandle,
-    in_transit: &Arc<AtomicUsize>,
-) -> Option<Vec<u8>> {
+fn answer_request(request: &[u8], process: &WinHandle, account: &Arc<Account>) -> Option<Vec<u8>> {
     if request.len() < 5 {
         return None;
     }
@@ -640,7 +895,7 @@ fn answer_request(
                 .chunks_exact(8)
                 .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
                 .collect();
-            deposit_for_child(&numbers, process, in_transit)
+            deposit_for_child(&numbers, process, account)
                 .map(|tickets| tickets.as_flattened().to_vec())
         },
         OP_REDEEM if items.len() == count * mem::size_of::<Ticket>() => {
@@ -648,7 +903,7 @@ fn answer_request(
                 .chunks_exact(mem::size_of::<Ticket>())
                 .map(|chunk| chunk.try_into().unwrap())
                 .collect();
-            redeem_for_child(&tickets, process).map(|numbers| {
+            redeem_for_child(&tickets, process, account).map(|numbers| {
                 numbers
                     .iter()
                     .flat_map(|number| number.to_le_bytes())
@@ -688,14 +943,15 @@ fn answer_request(
 }
 
 /// Copy the handles that a child named out of it and into the table. The child keeps its own
-/// and closes those that are to move. `in_transit` counts what the child has in the table.
+/// and closes those that are to move. `account` counts what the child has in the table.
 fn deposit_for_child(
     numbers: &[u64],
     process: &WinHandle,
-    in_transit: &Arc<AtomicUsize>,
+    account: &Arc<Account>,
 ) -> Result<Vec<Ticket>, WinError> {
     // Before anything is copied, so that a refused deposit costs the first process nothing.
-    let places = take_places(in_transit, numbers.len())?;
+    let places = take_places(account, numbers.len())?;
+    let given_by_the_child = End::given_by(account);
     let mut handles = Vec::with_capacity(numbers.len());
     for &number in numbers {
         if number == NO_HANDLE {
@@ -717,7 +973,9 @@ fn deposit_for_child(
                 DUPLICATE_SAME_ACCESS,
             )
         }?;
-        handles.push(WinHandle::new(copy));
+        let mut copy = WinHandle::new(copy);
+        copy.end = Some(given_by_the_child.clone());
+        handles.push(copy);
     }
     let deposited = handles
         .into_iter()
@@ -725,16 +983,25 @@ fn deposit_for_child(
         .map(|(handle, place)| Deposited {
             handle,
             place: Some(place),
-        });
-    Ok(deposit_in_table(deposited))
+            through: None,
+        })
+        .collect();
+    deposit_in_table(deposited, None)
 }
 
 /// Move the handles of `tickets` out of the table and into a child, and say what their numbers
 /// are there.
-fn redeem_for_child(tickets: &[Ticket], process: &WinHandle) -> Result<Vec<u64>, WinError> {
+fn redeem_for_child(
+    tickets: &[Ticket],
+    process: &WinHandle,
+    account: &Arc<Account>,
+) -> Result<Vec<u64>, WinError> {
     let handles = take_from_table(tickets)?;
     let mut numbers = Vec::with_capacity(handles.len());
     for handle in handles {
+        if let Some(end) = &handle.end {
+            end.moves_to(account);
+        }
         // An invalid handle stays one; a valid one is closed here whether or not the child
         // still exists to get it.
         let mut moved = move_handle_to_process(handle, process)?;
@@ -838,64 +1105,102 @@ pub fn channel_counts() -> ChannelCounts {
     }
 }
 
-/// Write one request or answer: its length, then its bytes.
-fn write_frame(pipe: &WinHandle, bytes: &[u8]) -> Result<(), WinError> {
-    if bytes.len() > MAX_FRAME {
-        return Err(error(ERROR_BAD_LENGTH, "a request on the control pipe"));
-    }
-    let mut frame = Vec::with_capacity(4 + bytes.len());
-    frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    frame.extend_from_slice(bytes);
-    let mut written = 0;
-    while written < frame.len() {
-        let mut count: u32 = 0;
-        unsafe {
-            WriteFile(
-                pipe.as_raw(),
-                Some(&frame[written..]),
-                Some(&mut count),
-                None,
-            )
-        }?;
-        if count == 0 {
-            return Err(error(ERROR_BROKEN_PIPE, "the control pipe"));
-        }
-        written += count as usize;
-    }
-    Ok(())
+/// An end of a control pipe, for requests and answers one after the other. One thread at a time
+/// reads and writes; another may call [`disconnect`](FramePipe::disconnect) meanwhile.
+struct FramePipe {
+    pipe: WinHandle,
+    /// The event of the one read or write that is under way. Windows resets it when one starts.
+    done: WinHandle,
 }
 
-fn read_exactly(pipe: &WinHandle, buffer: &mut [u8]) -> Result<(), WinError> {
-    let mut read = 0;
-    while read < buffer.len() {
-        let mut count: u32 = 0;
-        unsafe {
-            ReadFile(
-                pipe.as_raw(),
-                Some(&mut buffer[read..]),
-                Some(&mut count),
-                None,
-            )
-        }?;
-        if count == 0 {
-            return Err(error(ERROR_BROKEN_PIPE, "the control pipe"));
-        }
-        read += count as usize;
+impl FramePipe {
+    fn new(pipe: WinHandle) -> Result<FramePipe, WinError> {
+        let done = WinHandle::new(unsafe { CreateEventA(None, true, false, None) }?);
+        Ok(FramePipe { pipe, done })
     }
-    Ok(())
-}
 
-/// Read one request or answer.
-fn read_frame(pipe: &WinHandle) -> Result<Vec<u8>, WinError> {
-    let mut length = [0u8; 4];
-    read_exactly(pipe, &mut length)?;
-    let length = u32::from_le_bytes(length) as usize;
-    if length > MAX_FRAME {
-        return Err(error(ERROR_BAD_LENGTH, "a request on the control pipe"));
+    /// End every read and write on this pipe, those that are under way and later ones, in this
+    /// process and in whichever has the other end. Only for the end that made the pipe.
+    fn disconnect(&self) {
+        // It fails if the pipe has ended already, which is as good.
+        let _ = unsafe { DisconnectNamedPipe(self.pipe.as_raw()) };
     }
-    let mut bytes = vec![0u8; length];
-    read_exactly(pipe, &mut bytes)?;
-    Ok(bytes)
+
+    /// Start one read or write with `start`, and wait until it has ended. Returns how many bytes
+    /// it moved, which is never 0.
+    ///
+    /// The first process's end is opened for overlapped reads and writes, which need this. For a
+    /// child's end, which is not, Windows waits in `start` already.
+    fn wait_for(
+        &self,
+        start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
+    ) -> Result<usize, WinError> {
+        // SAFETY: an `OVERLAPPED` of zeros is a valid one. It stays where it is until Windows
+        // has said that the read or write is over: this returns only when none was started, or
+        // after `GetOverlappedResult`, which waits for it.
+        let mut overlapped: Box<OVERLAPPED> = Box::new(unsafe { mem::zeroed() });
+        overlapped.hEvent = self.done.as_raw();
+        match start(&mut *overlapped) {
+            Err(error) if error.code() != ERROR_IO_PENDING.to_hresult() => return Err(error),
+            _ => {},
+        }
+        let mut count: u32 = 0;
+        loop {
+            let result =
+                unsafe { GetOverlappedResult(self.pipe.as_raw(), &*overlapped, &mut count, true) };
+            match result {
+                // Not over yet, although this asked to wait: ask again rather than leave.
+                Err(error) if error.code() == ERROR_IO_INCOMPLETE.to_hresult() => {
+                    thread::sleep(Duration::from_millis(1))
+                },
+                Err(error) => return Err(error),
+                Ok(()) if count == 0 => return Err(error(ERROR_BROKEN_PIPE, "the control pipe")),
+                Ok(()) => return Ok(count as usize),
+            }
+        }
+    }
+
+    /// Write one request or answer: its length, then its bytes.
+    fn write_frame(&self, bytes: &[u8]) -> Result<(), WinError> {
+        if bytes.len() > MAX_FRAME {
+            return Err(error(ERROR_BAD_LENGTH, "a request on the control pipe"));
+        }
+        let mut frame = Vec::with_capacity(4 + bytes.len());
+        frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        frame.extend_from_slice(bytes);
+        let mut written = 0;
+        while written < frame.len() {
+            let rest = &frame[written..];
+            written += self.wait_for(|overlapped| unsafe {
+                WriteFile(self.pipe.as_raw(), Some(rest), None, Some(overlapped))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn read_exactly(&self, buffer: &mut [u8]) -> Result<(), WinError> {
+        let mut read = 0;
+        while read < buffer.len() {
+            let rest = &mut buffer[read..];
+            read += self.wait_for(|overlapped| unsafe {
+                ReadFile(self.pipe.as_raw(), Some(rest), None, Some(overlapped))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Read one request or answer.
+    fn read_frame(&self) -> Result<Vec<u8>, WinError> {
+        let mut length = [0u8; 4];
+        self.read_exactly(&mut length)?;
+        let length = u32::from_le_bytes(length) as usize;
+        if length > MAX_FRAME {
+            return Err(error(ERROR_BAD_LENGTH, "a request on the control pipe"));
+        }
+        let mut bytes = vec![0u8; length];
+        self.read_exactly(&mut bytes)?;
+        Ok(bytes)
+    }
 }
 
 /// The sending end as a handle, for a child to inherit as its first channel. The handle is not
@@ -963,8 +1268,9 @@ pub(super) mod testing {
 
     impl Client {
         pub(crate) fn new(control: OwnedHandle) -> Client {
+            let pipe = WinHandle::new(HANDLE(control.into_raw_handle()));
             Client(ControlPipe {
-                pipe: WinHandle::new(HANDLE(control.into_raw_handle())),
+                pipe: FramePipe::new(pipe).expect("an event"),
             })
         }
 
@@ -996,9 +1302,21 @@ pub(super) mod testing {
 
         /// Send bytes that are not a request, and say whether the first process still answers.
         pub(crate) fn send_raw(&mut self, bytes: &[u8]) -> Result<Vec<u8>, WinError> {
-            write_frame(&self.0.pipe, bytes)?;
-            read_frame(&self.0.pipe)
+            self.0.pipe.write_frame(bytes)?;
+            self.0.pipe.read_frame()
         }
+    }
+
+    /// How many handles, and how many bytes of shared memory behind them, wait for the child
+    /// that reads what is sent through `sender`. `None` if no child is known to read there.
+    pub(crate) fn waiting_behind(sender: &OsIpcSender) -> Option<(usize, u64)> {
+        let child = sender.handle.end.as_ref()?.reader.get()?;
+        let waiting = child.to_child();
+        Some((waiting.handles, waiting.shared_bytes))
+    }
+
+    pub(crate) fn wait_for_the_end(process: &WinHandle) -> bool {
+        super::wait_for_the_end(process)
     }
 
     /// Whether the handle of `ticket` is in the table of this process. It stays there.
@@ -1013,7 +1331,7 @@ pub(super) mod testing {
     /// child ([`enter_child`]).
     pub(crate) fn deposit_own_control_pipe(count: usize) -> Vec<Ticket> {
         let mut control = CONTROL.get().expect("a child").lock().unwrap();
-        let number = handle_to_number(&control.pipe);
+        let number = handle_to_number(&control.pipe.pipe);
         control.deposit(&vec![number; count]).unwrap()
     }
 

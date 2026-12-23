@@ -23,6 +23,16 @@ use std::os::windows::io::OwnedHandle;
 use serde_core::{Deserialize, Serialize};
 
 use super::{IpcReceiver, IpcSender};
+use crate::platform::broker::ChildLink;
+
+impl<T> IpcSender<T> {
+    /// Say that the child of `link` reads what is sent here, because it inherits the receiving
+    /// end: see [`ChildLink::reads_from`], which also says what is returned.
+    #[must_use]
+    pub fn is_read_by(&self, link: &ChildLink) -> bool {
+        link.reads_from(&self.os_sender)
+    }
+}
 
 /// The sending end as a handle. The handle is not inheritable as it comes.
 impl<T> From<IpcSender<T>> for OwnedHandle {
