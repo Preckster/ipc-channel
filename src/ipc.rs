@@ -7,8 +7,8 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 //
-// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles` and
-// `unfinished-message`.
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
+// `receiver-refused` and `unfinished-message`.
 
 use crate::error::SerDeError;
 pub use crate::platform::Group;
@@ -429,6 +429,19 @@ impl IpcReceiverSet {
         T: for<'de> Deserialize<'de> + Serialize,
     {
         Ok(self.os_receiver_set.add(receiver.os_receiver)?)
+    }
+
+    /// Like [add](IpcReceiverSet::add), for a receiver that this process made itself: a refusal is
+    /// always an error. On Windows `add` reports it as the end of that receiver instead (topic
+    /// `receiver-refused` in PRECK.md).
+    pub(crate) fn add_own<T>(&mut self, receiver: IpcReceiver<T>) -> Result<u64, io::Error>
+    where
+        T: for<'de> Deserialize<'de> + Serialize,
+    {
+        #[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
+        return Ok(self.os_receiver_set.add_own(receiver.os_receiver)?);
+        #[cfg(not(all(not(feature = "force-inprocess"), target_os = "windows")))]
+        self.add(receiver)
     }
 
     /// Add an [OpaqueIpcReceiver] to the set of receivers to be polled.

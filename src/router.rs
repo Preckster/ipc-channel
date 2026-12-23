@@ -8,7 +8,7 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`
-// and `unfinished-message`.
+// `receiver-refused` and `unfinished-message`.
 
 //! Routers allow converting IPC channels to crossbeam channels.
 //! The [RouterProxy] provides various methods to register
@@ -254,7 +254,7 @@ impl Router {
         wakeup_receiver: IpcReceiver<()>,
     ) -> io::Result<Router> {
         let mut ipc_receiver_set = IpcReceiverSet::new()?;
-        let msg_wakeup_id = ipc_receiver_set.add(wakeup_receiver)?;
+        let msg_wakeup_id = ipc_receiver_set.add_own(wakeup_receiver)?;
         Ok(Router {
             msg_receiver,
             msg_wakeup_id,
@@ -314,6 +314,9 @@ impl Router {
                             },
                         }
                     },
+                    IpcSelectionResult::ChannelClosed(id) if id == self.msg_wakeup_id => {
+                        panic!("the router's wake-up channel cannot be read; every route has ended")
+                    },
                     IpcSelectionResult::ChannelClosed(id) => {
                         let _ = self.handlers.remove(&id).unwrap();
                     },
@@ -347,3 +350,7 @@ pub type TypedRouterMultiHandler<T> = Box<dyn FnMut(Result<T, SerDeError>) + Sen
 
 /// Like [RouterOneShotHandler] but includes the type that will be passed to the callback
 pub type TypedRouterOneShotHandler<T> = Box<dyn FnOnce(Result<T, SerDeError>) + Send>;
+
+#[cfg(test)]
+#[path = "router_tests.rs"]
+mod tests;
