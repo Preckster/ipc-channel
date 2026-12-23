@@ -622,10 +622,8 @@ impl MessageReader {
     /// will need to wait using `fetch_async_result()`.
     /// (Or `fetch_iocp_result()` for readers in a set.)
     ///
-    /// The only exception is if the kernel indicates
-    /// that no operation was actually outstanding at this point.
-    /// In that case, the `async` data is released immediately;
-    /// and the caller should not attempt waiting for completion.
+    /// That holds as well if the kernel says that no operation was outstanding any more:
+    /// the read has ended then, and what it brought is still to be fetched.
     fn issue_async_cancel(&mut self) {
         unsafe {
             let result = CancelIoEx(
@@ -643,25 +641,12 @@ impl MessageReader {
                 // since that would affect further operations;
                 // and the caller definitely must not free the aliased data in that case!
                 //
-                // Sometimes `CancelIoEx()` fails with `ERROR_NOT_FOUND` though,
-                // meaning there is actually no async operation outstanding at this point.
-                // (Specifically, this is triggered by the `receiver_set_big_data()` test.)
-                // Not sure why that happens -- but I *think* it should be benign...
-                //
-                // In that case, we can safely free the async data right now;
-                // and the caller should not attempt to wait for completion.
+                // `ERROR_NOT_FOUND` is the exception: the read ended before it could be cancelled.
+                // It is then like any other read that has ended, and must be fetched like one
+                // (topic `receiver-set-drop`). Its bytes have left the pipe and are in the buffer,
+                // but are only counted when the result is fetched; and for a reader in a set, a
+                // completion packet waits in the set's IOCP, which must still find its reader.
                 assert!(error.code() == ERROR_NOT_FOUND.to_hresult());
-
-                // A reader in a set is not done yet: the read has ended, but its completion
-                // packet still waits in the set's IOCP. The reader must be there when the packet
-                // is fetched, or the packet belongs to no reader (topic `receiver-set-drop`).
-                if self.entry_id.is_some() {
-                    return;
-                }
-
-                let async_data = self.r#async.take().unwrap().into_inner();
-                self.handle = async_data.handle;
-                self.read_buf = async_data.buf;
             }
         }
     }
