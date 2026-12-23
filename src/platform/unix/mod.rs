@@ -6,9 +6,13 @@
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
+//
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`,
+// `untrusted-message`, `read-signal` and `unfinished-message`.
 
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
+use crate::platform::unfinished::{stall_limit, Group};
 use libc::{
     self, cmsghdr, linger, CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_NXTHDR, CMSG_SPACE, MAP_FAILED,
     MAP_SHARED, MSG_EOR, PROT_READ, PROT_WRITE, SOCK_SEQPACKET, SOL_SOCKET,
@@ -40,12 +44,17 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::{Builder, TempDir};
 use thiserror::Error;
 
+mod partial;
+#[cfg(all(test, target_os = "linux"))]
+mod partial_tests;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod sealed;
 #[cfg(all(test, target_os = "linux"))]
 mod signal_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod untrusted_tests;
+
+use self::partial::{Partial, Unfinished};
 
 const MAX_FDS_IN_CMSG: u32 = 64;
 
@@ -136,10 +145,13 @@ pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), UnixError> {
     }
 }
 
-#[derive(Clone, Copy)]
 struct PollEntry {
     pub id: u64,
     pub fd: RawFd,
+    /// Whom the channel's unfinished messages count against.
+    group: Group,
+    /// The message of this channel that has not all arrived yet.
+    unfinished: Option<Box<Unfinished>>,
 }
 
 #[derive(Debug)]
@@ -518,11 +530,18 @@ pub struct OsIpcReceiverSet {
     poll: Poll,
     pollfds: HashMap<Token, PollEntry, BuildHasherDefault<FxHasher>>,
     events: Events,
+    /// The channels with an unfinished message.
+    waiting: Vec<Token>,
+    /// Whether there is something to read of which no event will tell.
+    more: bool,
+    stall_limit: Option<Duration>,
+    /// `MOST_AT_FIRST`, but for a test.
+    most_at_first: usize,
 }
 
 impl Drop for OsIpcReceiverSet {
     fn drop(&mut self) {
-        for &PollEntry { id: _, fd } in self.pollfds.values() {
+        for &PollEntry { fd, .. } in self.pollfds.values() {
             let result = unsafe { libc::close(fd) };
             assert!(thread::panicking() || result == 0);
         }
@@ -537,14 +556,31 @@ impl OsIpcReceiverSet {
             poll: Poll::new()?,
             pollfds: HashMap::with_hasher(fx),
             events: Events::with_capacity(10),
+            waiting: Vec::new(),
+            more: false,
+            stall_limit: stall_limit(),
+            most_at_first: partial::MOST_AT_FIRST,
         })
     }
 
     pub fn add(&mut self, receiver: OsIpcReceiver) -> Result<u64, UnixError> {
+        self.add_in_group(receiver, Group::default())
+    }
+
+    pub fn add_in_group(
+        &mut self,
+        receiver: OsIpcReceiver,
+        group: Group,
+    ) -> Result<u64, UnixError> {
         let last_index = self.incrementor.next().unwrap();
         let fd = receiver.consume_fd();
         let fd_token = Token(fd as usize);
-        let poll_entry = PollEntry { id: last_index, fd };
+        let poll_entry = PollEntry {
+            id: last_index,
+            fd,
+            group,
+            unfinished: None,
+        };
         self.poll
             .registry()
             .register(&mut SourceFd(&fd), fd_token, Interest::READABLE)?;
@@ -553,10 +589,9 @@ impl OsIpcReceiverSet {
     }
 
     pub fn select(&mut self) -> Result<Vec<OsIpcSelectionResult>, UnixError> {
-        // Poll until we receive at least one event.
         loop {
-            match self.poll.poll(&mut self.events, None) {
-                Ok(()) if !self.events.is_empty() => break,
+            let time = self.poll_time(None);
+            match self.poll.poll(&mut self.events, time) {
                 Ok(()) => {},
                 Err(ref error) => {
                     if error.kind() != io::ErrorKind::Interrupted {
@@ -564,16 +599,10 @@ impl OsIpcReceiverSet {
                     }
                 },
             }
-
-            if !self.events.is_empty() {
-                break;
+            let results = self.turn();
+            if !results.is_empty() {
+                return Ok(results);
             }
-        }
-
-        match self.selection_results() {
-            Ok(v) => Ok(v),
-            Err(OsTrySelectError::Empty) => panic!("Blocking select cannot return Empty"),
-            Err(OsTrySelectError::IoError(e)) => Err(e),
         }
     }
 
@@ -586,66 +615,29 @@ impl OsIpcReceiverSet {
         &mut self,
         duration: Duration,
     ) -> Result<Vec<OsIpcSelectionResult>, OsTrySelectError> {
-        // Poll for the specified duration until we receive zero or more events.
-        match self.poll.poll(&mut self.events, Some(duration)) {
-            Ok(()) => (),
-            Err(ref error) => {
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(OsTrySelectError::IoError(UnixError::last()));
-                }
-            },
-        }
+        // Poll for the specified duration until there is something to return. An event need
+        // not give anything: it may be of a message of which only a part has arrived.
+        let start = Instant::now();
+        loop {
+            let left = duration.saturating_sub(start.elapsed());
+            let time = self.poll_time(Some(left));
+            match self.poll.poll(&mut self.events, time) {
+                Ok(()) => (),
+                Err(ref error) => {
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(OsTrySelectError::IoError(UnixError::last()));
+                    }
+                },
+            }
 
-        let v = self.selection_results()?;
-        if v.is_empty() {
-            Err(OsTrySelectError::Empty)
-        } else {
-            Ok(v)
-        }
-    }
-
-    fn selection_results(&mut self) -> Result<Vec<OsIpcSelectionResult>, OsTrySelectError> {
-        let mut selection_results = Vec::new();
-        for event in self.events.iter() {
-            let event_token = event.token();
-            let poll_entry = *self
-                .pollfds
-                .get(&event_token)
-                .expect("Got event for unknown token.");
-            loop {
-                match recv(poll_entry.fd, BlockingMode::Nonblocking) {
-                    Ok(ipc_message) => {
-                        selection_results.push(OsIpcSelectionResult::DataReceived(
-                            poll_entry.id,
-                            ipc_message,
-                        ));
-                    },
-                    Err(UnixError::Errno(code)) if code == EWOULDBLOCK => {
-                        // We tried to read another message from the file descriptor and
-                        // it would have blocked, so we have exhausted all of the data
-                        // pending to read.
-                        break;
-                    },
-                    // Closed, or a descriptor that cannot be read at all: it is whatever its
-                    // sender put into a message, and only its own place in the set ends.
-                    Err(_) => {
-                        self.pollfds.remove(&event_token).unwrap();
-                        self.poll
-                            .registry()
-                            .deregister(&mut SourceFd(&poll_entry.fd))
-                            .unwrap();
-                        unsafe {
-                            libc::close(poll_entry.fd);
-                        }
-
-                        selection_results.push(OsIpcSelectionResult::ChannelClosed(poll_entry.id));
-                        break;
-                    },
-                }
+            let results = self.turn();
+            if !results.is_empty() {
+                return Ok(results);
+            }
+            if start.elapsed() >= duration {
+                return Err(OsTrySelectError::Empty);
             }
         }
-
-        Ok(selection_results)
     }
 }
 
@@ -1088,8 +1080,24 @@ enum BlockingMode {
     Timeout(Duration),
 }
 
-#[allow(clippy::uninit_vec, clippy::type_complexity)]
+/// What the first packet of a message gave.
+enum First {
+    Whole(IpcMessage),
+    /// The first of several fragments.
+    Part(Partial),
+}
+
+/// One whole message. Only the wait for its first packet is as `blocking_mode` says.
 fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError> {
+    Ok(match recv_first(fd, blocking_mode)? {
+        First::Whole(message) => message,
+        // Once a message has begun, this waits for all of it.
+        First::Part(partial) => partial.read_to_the_end(),
+    })
+}
+
+#[allow(clippy::uninit_vec)]
+fn recv_first(fd: c_int, blocking_mode: BlockingMode) -> Result<First, UnixError> {
     let (mut channels, mut shared_memory_regions) = (Vec::new(), Vec::new());
     // Whether the message is one that cannot be read: a descriptor of it is missing or
     // cannot be used, or its lengths are not what this library sends.
@@ -1166,7 +1174,7 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
 
         // A packet without a whole header, or of another length than it states.
         if bytes_read < header_size || bytes_read != fragment_size {
-            return Ok(IpcMessage::unreadable());
+            return Ok(First::Whole(IpcMessage::unreadable()));
         }
         main_data_buffer.set_len(bytes_read - header_size);
     }
@@ -1177,16 +1185,16 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
     // which is closed with the others: the rest is not read, and its sender is told that
     // nobody receives it. The channel itself stays in step, one datagram for each first fragment.
     if unreadable {
-        return Ok(IpcMessage::unreadable());
+        return Ok(First::Whole(IpcMessage::unreadable()));
     }
 
     if total_size == main_data_buffer.len() {
         // Fast path: no fragments.
-        return Ok(IpcMessage::new(
+        return Ok(First::Whole(IpcMessage::new(
             main_data_buffer,
             channels,
             shared_memory_regions,
-        ));
+        )));
     }
 
     // Reassemble fragments.
@@ -1195,69 +1203,23 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
     // through which all the remaining fragments will be coming in.
     let Some(mut dedicated_rx) = channels.pop() else {
         // Not what this library sends: a first fragment of several without its channel.
-        return Ok(IpcMessage::unreadable());
+        return Ok(First::Whole(IpcMessage::unreadable()));
     };
     let dedicated_rx = dedicated_rx.to_receiver();
 
     // The total length is the sender's to write: check it before anything is allocated.
     let len = main_data_buffer.len();
     if total_size < len || total_size > MAX_MESSAGE_LEN {
-        return Ok(IpcMessage::unreadable());
+        return Ok(First::Whole(IpcMessage::unreadable()));
     }
 
-    // Extend the buffer to hold the entire message, without initialising the memory.
-    if main_data_buffer
-        .try_reserve_exact(total_size - len)
-        .is_err()
-    {
-        return Ok(IpcMessage::unreadable());
-    }
-
-    // Receive followup fragments directly into the main buffer.
-    while main_data_buffer.len() < total_size {
-        let write_pos = main_data_buffer.len();
-        let end_pos = cmp::min(
-            write_pos + OsIpcSender::fragment_size(*SYSTEM_SENDBUF_SIZE),
-            total_size,
-        );
-        let result = unsafe {
-            assert!(end_pos <= main_data_buffer.capacity());
-            main_data_buffer.set_len(end_pos);
-
-            // Integer underflow could make the following code unsound...
-            assert!(end_pos >= write_pos);
-
-            // Note: we always use blocking mode for followup fragments,
-            // to make sure that once we start receiving a multi-fragment message,
-            // we don't abort in the middle of it...
-            let result = libc::recv(
-                dedicated_rx.fd.get(),
-                main_data_buffer[write_pos..].as_mut_ptr() as *mut c_void,
-                end_pos - write_pos,
-                0,
-            );
-            main_data_buffer.set_len(write_pos + cmp::max(result, 0) as usize);
-            result
-        };
-
-        match result.cmp(&0) {
-            cmp::Ordering::Greater => continue,
-            cmp::Ordering::Less
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted =>
-            {
-                continue
-            },
-            // The channel is one that the sender made: what is wrong with it, its early end
-            // too, is wrong with this message only.
-            cmp::Ordering::Equal | cmp::Ordering::Less => return Ok(IpcMessage::unreadable()),
-        }
-    }
-
-    Ok(IpcMessage::new(
-        main_data_buffer,
+    Ok(First::Part(Partial {
+        buffer: main_data_buffer,
+        total: total_size,
         channels,
-        shared_memory_regions,
-    ))
+        regions: shared_memory_regions,
+        dedicated: dedicated_rx,
+    }))
 }
 
 // https://github.com/servo/ipc-channel/issues/192
@@ -1317,11 +1279,7 @@ impl UnixCmsg {
 
     unsafe fn recv(&mut self, fd: c_int, blocking_mode: BlockingMode) -> Result<usize, UnixError> {
         match blocking_mode {
-            BlockingMode::Nonblocking => {
-                if libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) < 0 {
-                    return Err(UnixError::last());
-                }
-            },
+            BlockingMode::Nonblocking => {},
             BlockingMode::Timeout(duration) => {
                 let events = libc::POLLIN | libc::POLLPRI | libc::POLLRDHUP;
 
@@ -1355,26 +1313,28 @@ impl UnixCmsg {
             BlockingMode::Blocking => {},
         }
 
-        let result = loop {
-            let result = recvmsg(fd, &mut self.msghdr, RECVMSG_FLAGS);
+        // For this one read, and not by a flag of the socket: a sender that made the socket
+        // shares that flag, and could clear it between setting it and the read.
+        let flags = match blocking_mode {
+            BlockingMode::Blocking => RECVMSG_FLAGS,
+            BlockingMode::Nonblocking | BlockingMode::Timeout(_) => {
+                RECVMSG_FLAGS | libc::MSG_DONTWAIT
+            },
+        };
+
+        loop {
+            let result = recvmsg(fd, &mut self.msghdr, flags);
 
             match result.cmp(&0) {
-                cmp::Ordering::Equal => break Err(UnixError::ChannelClosed),
+                cmp::Ordering::Equal => return Err(UnixError::ChannelClosed),
                 cmp::Ordering::Less => match UnixError::last() {
                     // A signal came before any message did, and nothing was taken: read again.
                     UnixError::Errno(libc::EINTR) => {},
-                    error => break Err(error),
+                    error => return Err(error),
                 },
-                cmp::Ordering::Greater => break Ok(result as usize),
-            }
-        };
-
-        if let BlockingMode::Nonblocking = blocking_mode {
-            if libc::fcntl(fd, libc::F_SETFL, 0) < 0 {
-                return Err(UnixError::last());
+                cmp::Ordering::Greater => return Ok(result as usize),
             }
         }
-        result
     }
 }
 

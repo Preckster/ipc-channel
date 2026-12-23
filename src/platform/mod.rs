@@ -10,6 +10,8 @@
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topic `broker-handles`.
 
 mod limits;
+mod unfinished;
+pub use self::unfinished::Group;
 
 #[cfg(all(
     not(feature = "force-inprocess"),
