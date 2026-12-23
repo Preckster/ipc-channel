@@ -36,12 +36,14 @@ use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::{Builder, TempDir};
 use thiserror::Error;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod sealed;
+#[cfg(all(test, target_os = "linux"))]
+mod signal_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod untrusted_tests;
 
@@ -1328,27 +1330,43 @@ impl UnixCmsg {
                     events,
                     revents: 0,
                 }];
-                let result = libc::poll(
-                    fd.as_mut_ptr(),
-                    fd.len() as _,
-                    duration.as_millis().try_into().unwrap_or(-1),
-                );
+                let started = Instant::now();
+                let mut left = duration;
+                loop {
+                    let result = libc::poll(
+                        fd.as_mut_ptr(),
+                        fd.len() as _,
+                        left.as_millis().try_into().unwrap_or(-1),
+                    );
 
-                match result.cmp(&0) {
-                    cmp::Ordering::Equal => return Err(UnixError::Errno(EAGAIN)),
-                    cmp::Ordering::Less => return Err(UnixError::last()),
-                    cmp::Ordering::Greater => {},
+                    match result.cmp(&0) {
+                        cmp::Ordering::Equal => return Err(UnixError::Errno(EAGAIN)),
+                        cmp::Ordering::Less => match UnixError::last() {
+                            // A signal ended the wait, not the channel: wait for the time left.
+                            UnixError::Errno(libc::EINTR) => {
+                                left = duration.saturating_sub(started.elapsed());
+                            },
+                            error => return Err(error),
+                        },
+                        cmp::Ordering::Greater => break,
+                    }
                 }
             },
             BlockingMode::Blocking => {},
         }
 
-        let result = recvmsg(fd, &mut self.msghdr, RECVMSG_FLAGS);
+        let result = loop {
+            let result = recvmsg(fd, &mut self.msghdr, RECVMSG_FLAGS);
 
-        let result = match result.cmp(&0) {
-            cmp::Ordering::Equal => Err(UnixError::ChannelClosed),
-            cmp::Ordering::Less => Err(UnixError::last()),
-            cmp::Ordering::Greater => Ok(result as usize),
+            match result.cmp(&0) {
+                cmp::Ordering::Equal => break Err(UnixError::ChannelClosed),
+                cmp::Ordering::Less => match UnixError::last() {
+                    // A signal came before any message did, and nothing was taken: read again.
+                    UnixError::Errno(libc::EINTR) => {},
+                    error => break Err(error),
+                },
+                cmp::Ordering::Greater => break Ok(result as usize),
+            }
         };
 
         if let BlockingMode::Nonblocking = blocking_mode {
