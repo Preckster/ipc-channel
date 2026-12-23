@@ -38,8 +38,8 @@ use windows::{
             CloseHandle, CompareObjectHandles, DuplicateHandle, GetLastError,
             DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS,
             ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
-            ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE,
-            INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+            ERROR_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+            WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
             CreateFileA, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
@@ -781,12 +781,7 @@ impl MessageReader {
                 // special handling for sync-completed operations.
                 Ok(_) => Ok(()),
                 Err(err) => {
-                    // `ERROR_MORE_DATA` is a warning, not a failure: a pipe in message mode, which
-                    // is never one of ours, had a message longer than the buffer. The read has
-                    // ended, and as with success its completion packet is on its way to the IOCP,
-                    // where it must still find its reader. Whoever fetches the result gets the
-                    // error (topic `receiver-refused`).
-                    if err == ERROR_IO_PENDING.to_hresult() || err == ERROR_MORE_DATA.to_hresult() {
+                    if err == ERROR_IO_PENDING.to_hresult() {
                         Ok(())
                     } else if err == ERROR_BROKEN_PIPE.to_hresult() {
                         win32_trace!("[$ {:?}] BROKEN_PIPE straight from ReadFile", self.handle);
