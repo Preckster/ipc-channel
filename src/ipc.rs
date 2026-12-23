@@ -7,9 +7,11 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 //
-// Changed in the fork Preckster/ipc-channel: see PRECK.md, topic `broker-handles`.
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles` and
+// `unfinished-message`.
 
 use crate::error::SerDeError;
+pub use crate::platform::Group;
 use crate::platform::{self, OsIpcChannel, OsIpcReceiver, OsIpcReceiverSet, OsIpcSender};
 use crate::platform::{
     OsIpcOneShotServer, OsIpcSelectionResult, OsIpcSharedMemory, OsOpaqueIpcChannel,
@@ -433,6 +435,53 @@ impl IpcReceiverSet {
     /// [OpaqueIpcReceiver]: struct.OpaqueIpcReceiver.html
     pub fn add_opaque(&mut self, receiver: OpaqueIpcReceiver) -> Result<u64, io::Error> {
         Ok(self.os_receiver_set.add(receiver.os_receiver)?)
+    }
+
+    /// Like [add](IpcReceiverSet::add), with whom the receiver's unfinished messages count
+    /// against (topic `unfinished-message` in PRECK.md).
+    pub fn add_in_group<T>(
+        &mut self,
+        receiver: IpcReceiver<T>,
+        group: Group,
+    ) -> Result<u64, io::Error>
+    where
+        T: for<'de> Deserialize<'de> + Serialize,
+    {
+        self.add_opaque_in_group(receiver.to_opaque(), group)
+    }
+
+    /// Like [add_opaque](IpcReceiverSet::add_opaque), with a group.
+    pub fn add_opaque_in_group(
+        &mut self,
+        receiver: OpaqueIpcReceiver,
+        group: Group,
+    ) -> Result<u64, io::Error> {
+        // Where a set has no unfinished messages, there is nothing to count.
+        #[cfg(all(
+            not(feature = "force-inprocess"),
+            any(
+                target_os = "linux",
+                target_os = "openbsd",
+                target_os = "freebsd",
+                target_os = "illumos",
+            )
+        ))]
+        return Ok(self
+            .os_receiver_set
+            .add_in_group(receiver.os_receiver, group)?);
+        #[cfg(not(all(
+            not(feature = "force-inprocess"),
+            any(
+                target_os = "linux",
+                target_os = "openbsd",
+                target_os = "freebsd",
+                target_os = "illumos",
+            )
+        )))]
+        {
+            let _ = group;
+            self.add_opaque(receiver)
+        }
     }
 
     /// Wait for IPC messages received on any of the receivers in the set. The
