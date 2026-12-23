@@ -15,17 +15,18 @@ use std::mem;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::process::Child;
 use std::slice;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, CompareObjectHandles, ERROR_INVALID_HANDLE, ERROR_NOT_FOUND, HANDLE,
+    CloseHandle, CompareObjectHandles, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA,
+    ERROR_NOT_FOUND, HANDLE,
 };
 use windows::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE, SEC_RESERVE};
-use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess};
+use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess, GetProcessHandleCount};
 
-use super::broker::testing::{duplicate_child_end, Client};
+use super::broker::testing::{deposit_own_control_pipe, duplicate_child_end, is_in_table, Client};
 use super::broker::{self, ChildLink, Ticket, Transfer};
 use super::{
     channel, write_buf, AtomicMode, MessageHeader, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
@@ -113,10 +114,30 @@ fn a_ticket_that_was_never_given_out_fails_the_redemption() {
     let error = broker::redeem(&[tickets[0], unknown, tickets[1]]).unwrap_err();
     assert_eq!(error.code(), ERROR_NOT_FOUND.to_hresult());
 
-    // The handle before the unknown ticket was taken out and closed; the one after it is
-    // still there.
-    assert!(broker::redeem(&tickets[..1]).is_err());
-    assert_eq!(broker::redeem(&tickets[1..]).unwrap().len(), 1);
+    // The handles of the others were taken out and closed, before the unknown ticket and after
+    // it: nothing of the message stays in the table.
+    for ticket in &tickets {
+        assert!(!is_in_table(ticket));
+    }
+}
+
+#[test]
+fn a_redemption_that_fails_gives_every_place_back() {
+    const MOST: usize = broker::MOST_IN_TRANSIT_FOR_A_CHILD;
+    let _alone = counting_handles();
+    let mut child = link_to_this_process();
+    let event = new_event();
+
+    let tickets = child.deposit(&[number_of(&event); 2]).unwrap();
+    let unknown: Ticket = [0xA5; 16];
+    let error = broker::redeem(&[tickets[0], unknown, tickets[1]]).unwrap_err();
+    assert_eq!(error.code(), ERROR_NOT_FOUND.to_hresult());
+
+    // The child may have as many in transit as before the message.
+    let all = child
+        .deposit(&vec![number_of(&event); MOST])
+        .expect("no place is still taken");
+    drop(broker::redeem(&all).unwrap());
 }
 
 #[test]
@@ -193,6 +214,173 @@ fn the_first_process_refuses_numbers_that_are_not_handles() {
     // The child is still served.
     let tickets = child.deposit(&[number_of(&event)]).unwrap();
     assert_eq!(broker::redeem(&tickets).unwrap().len(), 1);
+}
+
+/// How many handles this process has open.
+fn open_handles() -> usize {
+    let mut count = 0;
+    unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.expect("a count");
+    count as usize
+}
+
+/// The other tests of this program run at the same time and open handles of their own: far
+/// fewer than this.
+const OTHERS: usize = 1000;
+
+/// Held by each test that opens thousands of handles, so that no two of them count each
+/// other's.
+fn counting_handles() -> MutexGuard<'static, ()> {
+    static COUNTING: Mutex<()> = Mutex::new(());
+    COUNTING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Wait until the handle of `ticket` has left the table, for at most [`PATIENCE`].
+fn wait_until_swept(ticket: &Ticket) {
+    let started = Instant::now();
+    while is_in_table(ticket) {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the handle is still in the table"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn what_a_child_left_in_transit_is_closed_after_a_grace_period() {
+    const MOST: usize = broker::MOST_IN_TRANSIT_FOR_A_CHILD;
+    let _alone = counting_handles();
+    let mut child = link_to_this_process();
+    let mut other_child = link_to_this_process();
+    let event = new_event();
+    let before = open_handles();
+
+    let of_the_other = other_child.deposit(&[number_of(&event)]).unwrap();
+    let held = child.deposit(&vec![number_of(&event); MOST]).unwrap();
+    let peak = open_handles();
+    // The child ends: its control pipe breaks.
+    drop(child);
+
+    // A message that it had sent before can still be received for a while.
+    thread::sleep(broker::GRACE_AFTER_A_CHILD / 3);
+    assert_eq!(broker::redeem(&held[..1]).unwrap().len(), 1);
+
+    // Then what is left is closed. (All of it leaves the table at once, and is closed next.)
+    wait_until_swept(&held[1]);
+    assert!(held.iter().all(|ticket| !is_in_table(ticket)));
+    let started = Instant::now();
+    while open_handles() > before + OTHERS {
+        assert!(started.elapsed() < PATIENCE, "the handles are still open");
+        thread::sleep(Duration::from_millis(50));
+    }
+    println!(
+        "a child that ends with {MOST} handles in transit: the first process had {before} \
+         handles open before, {peak} with them and {} after the grace period",
+        open_handles()
+    );
+    assert!(
+        peak + OTHERS >= before + MOST,
+        "{before} before, {peak} at the peak"
+    );
+    let error = broker::redeem(&held[1..2]).unwrap_err();
+    assert_eq!(error.code(), ERROR_NOT_FOUND.to_hresult());
+
+    // What a child that has not ended deposited is still there.
+    assert_eq!(broker::redeem(&of_the_other).unwrap().len(), 1);
+}
+
+#[test]
+fn cross_process_a_child_cannot_keep_its_handles_in_transit_by_depositing_its_control_pipe() {
+    if let Some(name) = get_channel_name_arg("server") {
+        // The spawned process. With its own end of the control pipe in the first process's
+        // table, that pipe does not break when this process ends.
+        let to_parent = OsIpcSender::connect(name).unwrap();
+        let tickets = deposit_own_control_pipe(3);
+        to_parent
+            .send(tickets.as_flattened(), vec![], vec![])
+            .unwrap();
+        unsafe {
+            libc::exit(0);
+        }
+    }
+
+    let (server, name) = OsIpcOneShotServer::new().unwrap();
+    let mut child = spawn_server(
+        "cross_process_a_child_cannot_keep_its_handles_in_transit_by_depositing_its_control_pipe",
+        &[("server", &*name)],
+    );
+    let (_from_child, message) = accept(server, &mut child);
+    assert!(child.wait().expect("the child ends").success());
+
+    let tickets: Vec<Ticket> = message
+        .data
+        .chunks_exact(mem::size_of::<Ticket>())
+        .map(|chunk| chunk.try_into().unwrap())
+        .collect();
+    assert_eq!(tickets.len(), 3);
+    assert!(tickets.iter().all(is_in_table));
+    for ticket in &tickets {
+        wait_until_swept(ticket);
+    }
+}
+
+#[test]
+fn a_child_has_only_so_many_handles_in_transit() {
+    const MOST: usize = broker::MOST_IN_TRANSIT_FOR_A_CHILD;
+    let _alone = counting_handles();
+    let mut child = link_to_this_process();
+    let mut other_child = link_to_this_process();
+    let event = new_event();
+    let before = open_handles();
+
+    // A child that deposits and sends nothing: four times what it may have, 256 at a time.
+    let mut held: Vec<Ticket> = Vec::new();
+    let mut refused = 0;
+    for _ in 0..4 * MOST / 256 {
+        match child.deposit(&[number_of(&event); 256]) {
+            Ok(tickets) => held.extend(tickets),
+            Err(error) => {
+                assert_eq!(error.code(), ERROR_NOT_ENOUGH_QUOTA.to_hresult());
+                refused += 1;
+            },
+        }
+    }
+    let peak = open_handles();
+    println!(
+        "a child that deposits {} handles: {} held, {refused} deposits refused; the first \
+         process had {before} handles open before and {peak} after",
+        4 * MOST,
+        held.len()
+    );
+    assert_eq!(held.len(), MOST);
+    assert!(
+        peak <= before + MOST + OTHERS,
+        "{before} before, {peak} after"
+    );
+
+    // The bound is the child's own: another child is served.
+    let tickets = other_child.deposit(&[number_of(&event)]).unwrap();
+    assert_eq!(broker::redeem(&tickets).unwrap().len(), 1);
+
+    // A handle that is redeemed, by whomever, makes room for one more and no more than one. A
+    // deposit that does not fit is refused whole.
+    drop(broker::redeem(&held[..1]).unwrap());
+    assert!(child.deposit(&[number_of(&event); 2]).is_err());
+    held[0] = child.deposit(&[number_of(&event)]).unwrap()[0];
+    assert!(child.deposit(&[number_of(&event)]).is_err());
+
+    // A deposit that fails for another reason gives its places back.
+    drop(broker::redeem(&held[..2]).unwrap());
+    assert!(child.deposit(&[number_of(&event), 0]).is_err());
+    let again = child.deposit(&[number_of(&event); 2]).unwrap();
+    held[..2].copy_from_slice(&again);
+
+    // With all of them redeemed, a message may bring as many again.
+    drop(broker::redeem(&held).unwrap());
+    let all = child.deposit(&vec![number_of(&event); MOST]).unwrap();
+    drop(broker::redeem(&all).unwrap());
 }
 
 #[test]
@@ -640,6 +828,160 @@ fn cross_process_receiving_end_as_an_inherited_handle() {
     assert_eq!(hear(&from_child, &mut child), "heard the second");
     drop(to_child);
     assert!(child.wait().expect("the child ends").success());
+}
+
+/// A set of two receivers, and their sending ends.
+fn set_of_two() -> (OsIpcReceiverSet, OsIpcSender, OsIpcSender) {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let (first_sender, first) = channel().unwrap();
+    let (second_sender, second) = channel().unwrap();
+    set.add(first).unwrap();
+    set.add(second).unwrap();
+    (set, first_sender, second_sender)
+}
+
+#[test]
+fn a_set_can_be_dropped_while_a_message_waits_in_it() {
+    // The message ends the read of the one receiver, and the packet that says so waits in the
+    // set. The read of the other is still going on when the set is dropped.
+    let (set, first, _second) = set_of_two();
+    first.send(b"never selected", vec![], vec![]).unwrap();
+    drop(set);
+    assert!(first.send(b"nobody", vec![], vec![]).is_err());
+
+    // The same with the receivers the other way round.
+    let (set, _first, second) = set_of_two();
+    second.send(b"never selected", vec![], vec![]).unwrap();
+    drop(set);
+    assert!(second.send(b"nobody", vec![], vec![]).is_err());
+}
+
+#[test]
+fn a_set_can_be_dropped_while_the_end_of_a_channel_waits_in_it() {
+    let (set, first, second) = set_of_two();
+    drop(first);
+    drop(set);
+    assert!(second.send(b"nobody", vec![], vec![]).is_err());
+}
+
+#[test]
+fn a_message_that_comes_as_its_read_is_given_up_is_not_lost() {
+    // `try_recv_timeout` gives its read up when the time has passed. Here the message comes just
+    // before that: it ends the read, so there is nothing left to cancel.
+    let (sender, receiver) = channel().unwrap();
+    receiver.reader.borrow_mut().start_read().unwrap();
+    sender.send(b"first", vec![], vec![]).unwrap();
+    receiver.reader.borrow_mut().cancel_io();
+    sender.send(b"second", vec![], vec![]).unwrap();
+    assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"first");
+    assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"second");
+}
+
+/// Run `test` on a thread of its own, and fail if it has not ended after five seconds. A set
+/// cannot move to another thread, so the test makes it there.
+fn ends_in_time(test: impl FnOnce() + Send + 'static) {
+    let (done, is_done) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        test();
+        let _ = done.send(());
+    });
+    if let Err(mpsc::RecvTimeoutError::Timeout) = is_done.recv_timeout(Duration::from_secs(5)) {
+        panic!("it has not ended after five seconds");
+    }
+    thread.join().expect("the test on the thread passes");
+}
+
+/// A receiver whose read began outside a set and has ended with the message "early".
+fn read_before_it_is_added() -> (OsIpcSender, OsIpcReceiver) {
+    let (sender, receiver) = channel().unwrap();
+    assert!(receiver.try_recv().is_err(), "nothing was sent yet");
+    sender.send(b"early", vec![], vec![]).unwrap();
+    (sender, receiver)
+}
+
+/// What one `select` reports: the data of each message, and `None` for the end of a channel.
+fn selected(set: &mut OsIpcReceiverSet) -> Vec<Option<Vec<u8>>> {
+    set.select()
+        .unwrap()
+        .into_iter()
+        .map(|result| match result {
+            OsIpcSelectionResult::DataReceived(_, message) => Some(message.data),
+            OsIpcSelectionResult::ChannelClosed(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_set_can_be_dropped_after_a_receiver_was_added_whose_read_had_ended() {
+    ends_in_time(|| {
+        let (_sender, receiver) = read_before_it_is_added();
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        set.add(receiver).unwrap();
+        drop(set);
+    });
+}
+
+#[test]
+fn a_set_reports_a_message_that_was_read_before_its_receiver_was_added() {
+    ends_in_time(|| {
+        let (sender, receiver) = read_before_it_is_added();
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        set.add(receiver).unwrap();
+        assert_eq!(selected(&mut set), [Some(b"early".to_vec())]);
+        // From then on it is a receiver like any other.
+        sender.send(b"later", vec![], vec![]).unwrap();
+        assert_eq!(selected(&mut set), [Some(b"later".to_vec())]);
+        drop(sender);
+        assert_eq!(selected(&mut set), [None]);
+    });
+}
+
+#[test]
+fn a_set_takes_a_receiver_whose_read_still_waits() {
+    ends_in_time(|| {
+        let (sender, receiver) = channel().unwrap();
+        assert!(receiver.try_recv().is_err(), "nothing was sent yet");
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        set.add(receiver).unwrap();
+        sender.send(b"later", vec![], vec![]).unwrap();
+        assert_eq!(selected(&mut set), [Some(b"later".to_vec())]);
+    });
+}
+
+#[test]
+fn a_set_reports_a_message_that_waits_in_the_buffer_of_its_receiver() {
+    ends_in_time(|| {
+        // Both messages are in the pipe before the first read, which takes the bytes of both.
+        let (sender, receiver) = channel().unwrap();
+        sender.send(b"first", vec![], vec![]).unwrap();
+        sender.send(b"second", vec![], vec![]).unwrap();
+        assert_eq!(receiver.recv().unwrap().data, b"first");
+        // The channel has ended as well, which must not hide the message.
+        drop(sender);
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        set.add(receiver).unwrap();
+        let mut reported = Vec::new();
+        while reported.last() != Some(&None) {
+            reported.extend(selected(&mut set));
+        }
+        assert_eq!(reported, [Some(b"second".to_vec()), None]);
+    });
+}
+
+#[test]
+fn a_message_in_the_buffer_of_a_receiver_that_is_sent_is_lost() {
+    // This is how it is, also in ipc-channel, and not how it should be: only the handle travels.
+    // A change to it is to show here.
+    let (sender, receiver) = ipc::channel::<String>().unwrap();
+    sender.send("first".to_owned()).unwrap();
+    sender.send("in the buffer".to_owned()).unwrap();
+    assert_eq!(receiver.recv().unwrap(), "first");
+
+    let (carrier, carried) = ipc::channel::<IpcReceiver<String>>().unwrap();
+    carrier.send(receiver).unwrap();
+    let receiver = carried.recv().unwrap();
+    sender.send("in the pipe".to_owned()).unwrap();
+    assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap(), "in the pipe");
 }
 
 #[path = "large_send_tests.rs"]
