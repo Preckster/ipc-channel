@@ -8,7 +8,7 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
-// `large-send`, `receiver-set-drop`, `read-event` and `receiver-refused`.
+// `large-send`, `receiver-set-drop`, `read-event`, `receiver-refused` and `transit-bound`.
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use postcard;
@@ -142,8 +142,9 @@ pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), WinError> {
     let pipe_id = make_pipe_id();
     let pipe_name = make_pipe_name(&pipe_id);
 
-    let receiver = OsIpcReceiver::new_named(&pipe_name)?;
-    let sender = OsIpcSender::connect_named(&pipe_name)?;
+    let mut receiver = OsIpcReceiver::new_named(&pipe_name)?;
+    let mut sender = OsIpcSender::connect_named(&pipe_name)?;
+    broker::know_both_ends(&mut sender.handle, &mut receiver.reader.get_mut().handle);
 
     Ok((sender, receiver))
 }
@@ -380,7 +381,9 @@ fn dup_handle_to_process_with_flags(
 
 /// Duplicate a handle in the current process.
 fn dup_handle(handle: &WinHandle) -> Result<WinHandle, WinError> {
-    dup_handle_to_process(handle, &WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()))
+    let mut copy = dup_handle_to_process(handle, &WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()))?;
+    copy.end = handle.end.clone();
+    Ok(copy)
 }
 
 /// Duplicate a handle to the target process.
@@ -393,7 +396,7 @@ fn dup_handle_to_process(
 
 /// Duplicate a handle to the target process, closing the source handle.
 fn move_handle_to_process(
-    handle: WinHandle,
+    mut handle: WinHandle,
     other_process: &WinHandle,
 ) -> Result<WinHandle, WinError> {
     let result = dup_handle_to_process_with_flags(
@@ -403,13 +406,16 @@ fn move_handle_to_process(
     );
     // Since the handle was moved to another process, the original is no longer valid;
     // so we probably shouldn't try to close it explicitly?
-    mem::forget(handle);
+    handle.take_raw();
     result
 }
 
 #[derive(Debug)]
 struct WinHandle {
     handle: HANDLE,
+    /// In a first process, for an end of a channel: which child reads what is sent through it
+    /// (topic `transit-bound`).
+    end: Option<broker::End>,
 }
 
 unsafe impl Send for WinHandle {}
@@ -430,6 +436,7 @@ impl Default for WinHandle {
     fn default() -> WinHandle {
         WinHandle {
             handle: INVALID_HANDLE_VALUE,
+            end: None,
         }
     }
 }
@@ -442,12 +449,13 @@ impl PartialEq for WinHandle {
 
 impl WinHandle {
     fn new(handle: HANDLE) -> WinHandle {
-        WinHandle { handle }
+        WinHandle { handle, end: None }
     }
 
     fn invalid() -> WinHandle {
         WinHandle {
             handle: INVALID_HANDLE_VALUE,
+            end: None,
         }
     }
 
@@ -464,7 +472,7 @@ impl WinHandle {
     }
 
     fn take(&mut self) -> WinHandle {
-        WinHandle::new(self.take_raw())
+        mem::take(self)
     }
 }
 
@@ -1423,7 +1431,7 @@ impl OsIpcSender {
 
         for shmem in &shared_memory_regions {
             // shmem.handle, shmem.length
-            transfers.push(broker::Transfer::Copy(&shmem.handle));
+            transfers.push(broker::Transfer::Copy(&shmem.handle, shmem.length as u64));
             oob.shmem_tickets
                 .push((broker::NO_TICKET, shmem.length as u64));
         }
@@ -1460,7 +1468,7 @@ impl OsIpcSender {
                 None
             };
 
-        let tickets = broker::deposit(transfers)?;
+        let tickets = broker::deposit(transfers, self.handle.end.as_ref())?;
         for (place, ticket) in oob.tickets_mut().zip(&tickets) {
             *place = *ticket;
         }

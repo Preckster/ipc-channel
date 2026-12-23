@@ -88,7 +88,8 @@ fn a_ticket_gives_the_handle_back_once() {
     let events = [new_event(), new_event(), new_event()];
     let numbers: Vec<u64> = events.iter().map(number_of).collect();
 
-    let tickets = broker::deposit(events.into_iter().map(Transfer::Move).collect()).unwrap();
+    let transfers = events.into_iter().map(Transfer::Move).collect();
+    let tickets = broker::deposit(transfers, None).unwrap();
     assert_eq!(tickets.len(), 3);
     assert!(tickets[0] != tickets[1] && tickets[1] != tickets[2] && tickets[0] != tickets[2]);
 
@@ -104,7 +105,7 @@ fn a_ticket_gives_the_handle_back_once() {
 #[test]
 fn a_copy_leaves_the_sender_its_handle() {
     let event = new_event();
-    let tickets = broker::deposit(vec![Transfer::Copy(&event)]).unwrap();
+    let tickets = broker::deposit(vec![Transfer::Copy(&event, 0)], None).unwrap();
     let handles = broker::redeem(&tickets).unwrap();
     assert_ne!(number_of(&handles[0]), number_of(&event));
     assert!(handles[0] == event, "both are handles to the same object");
@@ -113,11 +114,8 @@ fn a_copy_leaves_the_sender_its_handle() {
 
 #[test]
 fn a_ticket_that_was_never_given_out_fails_the_redemption() {
-    let tickets = broker::deposit(vec![
-        Transfer::Move(new_event()),
-        Transfer::Move(new_event()),
-    ])
-    .unwrap();
+    let transfers = vec![Transfer::Move(new_event()), Transfer::Move(new_event())];
+    let tickets = broker::deposit(transfers, None).unwrap();
     let unknown: Ticket = [0xA5; 16];
 
     let error = broker::redeem(&[tickets[0], unknown, tickets[1]]).unwrap_err();
@@ -151,7 +149,7 @@ fn a_redemption_that_fails_gives_every_place_back() {
 
 #[test]
 fn an_invalid_handle_travels_as_one() {
-    let tickets = broker::deposit(vec![Transfer::Move(WinHandle::invalid())]).unwrap();
+    let tickets = broker::deposit(vec![Transfer::Move(WinHandle::invalid())], None).unwrap();
     let handles = broker::redeem(&tickets).unwrap();
     assert!(!handles[0].is_valid());
 }
@@ -173,7 +171,7 @@ fn the_first_process_deposits_and_a_child_redeems() {
     let mut child = link_to_this_process();
     let event = new_event();
 
-    let tickets = broker::deposit(vec![Transfer::Copy(&event)]).unwrap();
+    let tickets = broker::deposit(vec![Transfer::Copy(&event, 0)], None).unwrap();
     let numbers = child.redeem(&tickets).unwrap();
     assert!(same_object(numbers[0], &event));
     close(numbers[0]);
@@ -524,7 +522,7 @@ fn section(length: u32, flags: u32) -> WinHandle {
 
 /// A message that brings `handle` as a region of `stated` bytes.
 fn send_region(sender: &OsIpcSender, handle: &WinHandle, stated: u64) {
-    let tickets = broker::deposit(vec![Transfer::Copy(handle)]).unwrap();
+    let tickets = broker::deposit(vec![Transfer::Copy(handle, stated)], None).unwrap();
     let oob = OutOfBandMessage {
         channel_tickets: vec![],
         shmem_tickets: vec![(tickets[0], stated)],
@@ -589,7 +587,7 @@ fn a_region_that_is_not_as_long_as_stated_is_refused() {
 fn send_stated_data(sender: &OsIpcSender, stated: u64) -> OsIpcSender {
     let (rest_sender, rest_receiver) = channel().unwrap();
     let handle = rest_receiver.reader.into_inner().handle.take();
-    let tickets = broker::deposit(vec![Transfer::Move(handle)]).unwrap();
+    let tickets = broker::deposit(vec![Transfer::Move(handle)], None).unwrap();
     let oob = OutOfBandMessage {
         channel_tickets: vec![],
         shmem_tickets: vec![],
@@ -631,7 +629,7 @@ fn a_message_that_cannot_be_taken_leaves_the_set_alone() {
     let id = set.add(receiver).unwrap();
     // A channel travels with it, which nobody takes.
     let (carried, _other) = channel().unwrap();
-    let tickets = broker::deposit(vec![Transfer::Move(carried.handle)]).unwrap();
+    let tickets = broker::deposit(vec![Transfer::Move(carried.handle)], None).unwrap();
     let oob = OutOfBandMessage {
         channel_tickets: vec![tickets[0]],
         shmem_tickets: vec![([0x5A; 16], 1)],
@@ -1383,3 +1381,6 @@ fn a_message_too_long_is_an_error_for_a_receiver_that_is_read_by_itself() {
 
 #[path = "large_send_tests.rs"]
 mod large_send;
+
+#[path = "to_child_tests.rs"]
+mod to_child;

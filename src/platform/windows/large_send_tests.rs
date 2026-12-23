@@ -46,7 +46,7 @@ const WATCHED_FOR: Duration = Duration::from_secs(2);
 const ALONE_PATIENCE: Duration = Duration::from_secs(180);
 
 /// A started process that ends with the test, however the test ends.
-struct EndsWithTheTest(Child);
+pub(super) struct EndsWithTheTest(pub(super) Child);
 
 impl Drop for EndsWithTheTest {
     fn drop(&mut self) {
@@ -56,16 +56,19 @@ impl Drop for EndsWithTheTest {
 }
 
 /// Whether this process is the one that `run_alone` started.
-fn is_alone() -> bool {
+pub(super) fn is_alone() -> bool {
     get_channel_name_arg("alone").is_some()
 }
 
 /// Run the test `test` of this module again, in a process of its own, and require that it
 /// passes there. That process is not given a control pipe: it is a first process.
 fn run_alone(test: &str) {
-    let (_, module) = module_path!()
-        .split_once("::")
-        .expect("a module of this crate");
+    run_alone_in(module_path!(), test);
+}
+
+/// [`run_alone`] for a test of the module with the path `module`.
+pub(super) fn run_alone_in(module: &str, test: &str) {
+    let (_, module) = module.split_once("::").expect("a module of this crate");
     let mut alone = EndsWithTheTest(
         Command::new(env::current_exe().unwrap())
             .arg(format!("{module}::{test}"))
