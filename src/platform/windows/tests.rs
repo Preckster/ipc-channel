@@ -557,5 +557,18 @@ fn a_set_can_be_dropped_while_the_end_of_a_channel_waits_in_it() {
     assert!(second.send(b"nobody", vec![], vec![]).is_err());
 }
 
+#[test]
+fn a_message_that_comes_as_its_read_is_given_up_is_not_lost() {
+    // `try_recv_timeout` gives its read up when the time has passed. Here the message comes just
+    // before that: it ends the read, so there is nothing left to cancel.
+    let (sender, receiver) = channel().unwrap();
+    receiver.reader.borrow_mut().start_read().unwrap();
+    sender.send(b"first", vec![], vec![]).unwrap();
+    receiver.reader.borrow_mut().cancel_io();
+    sender.send(b"second", vec![], vec![]).unwrap();
+    assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"first");
+    assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"second");
+}
+
 #[path = "large_send_tests.rs"]
 mod large_send;
