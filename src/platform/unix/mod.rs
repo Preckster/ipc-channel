@@ -6,9 +6,6 @@
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
-//
-// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`,
-// `untrusted-message` and `receiver-refused`.
 
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
@@ -519,9 +516,6 @@ pub struct OsIpcReceiverSet {
     poll: Poll,
     pollfds: HashMap<Token, PollEntry, BuildHasherDefault<FxHasher>>,
     events: Events,
-    /// Receivers that could not be polled when they were added. The next `select()` reports their
-    /// end (topic `receiver-refused`).
-    refused: Vec<u64>,
 }
 
 impl Drop for OsIpcReceiverSet {
@@ -541,44 +535,22 @@ impl OsIpcReceiverSet {
             poll: Poll::new()?,
             pollfds: HashMap::with_hasher(fx),
             events: Events::with_capacity(10),
-            refused: vec![],
         })
     }
 
     pub fn add(&mut self, receiver: OsIpcReceiver) -> Result<u64, UnixError> {
         let last_index = self.incrementor.next().unwrap();
-        let fd = receiver.fd.get();
+        let fd = receiver.consume_fd();
         let fd_token = Token(fd as usize);
         let poll_entry = PollEntry { id: last_index, fd };
-        let registered =
-            self.poll
-                .registry()
-                .register(&mut SourceFd(&fd), fd_token, Interest::READABLE);
-        // The descriptor may be whatever another process put into a message; a regular file, for
-        // example, cannot be polled. That is the end of this receiver, which closes it here, and
-        // no error of the set.
-        if registered.is_err() {
-            self.refused.push(last_index);
-            return Ok(last_index);
-        }
-        receiver.consume_fd();
+        self.poll
+            .registry()
+            .register(&mut SourceFd(&fd), fd_token, Interest::READABLE)?;
         self.pollfds.insert(fd_token, poll_entry);
         Ok(last_index)
     }
 
-    /// The ends of the receivers that were refused since the last call.
-    fn take_refused(&mut self) -> Vec<OsIpcSelectionResult> {
-        self.refused
-            .drain(..)
-            .map(OsIpcSelectionResult::ChannelClosed)
-            .collect()
-    }
-
     pub fn select(&mut self) -> Result<Vec<OsIpcSelectionResult>, UnixError> {
-        if !self.refused.is_empty() {
-            return Ok(self.take_refused());
-        }
-
         // Poll until we receive at least one event.
         loop {
             match self.poll.poll(&mut self.events, None) {
@@ -612,10 +584,6 @@ impl OsIpcReceiverSet {
         &mut self,
         duration: Duration,
     ) -> Result<Vec<OsIpcSelectionResult>, OsTrySelectError> {
-        if !self.refused.is_empty() {
-            return Ok(self.take_refused());
-        }
-
         // Poll for the specified duration until we receive zero or more events.
         match self.poll.poll(&mut self.events, Some(duration)) {
             Ok(()) => (),

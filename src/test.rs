@@ -532,10 +532,7 @@ fn router_simple_global() {
 
 /// Route `refused`, which a set of receivers refuses. Its callback must be dropped, as at the end
 /// of a channel, and the routes before it and after it must go on (topic `receiver-refused`).
-#[cfg(all(
-    not(feature = "force-inprocess"),
-    any(target_os = "windows", target_os = "linux")
-))]
+#[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
 pub(crate) fn assert_only_its_own_route_ends(refused: IpcReceiver<String>) {
     const PATIENCE: Duration = Duration::from_secs(10);
     let router = RouterProxy::new();

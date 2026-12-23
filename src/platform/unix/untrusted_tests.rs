@@ -367,59 +367,21 @@ fn a_receiver_that_cannot_be_read_leaves_the_set_alone() {
     }
 }
 
-/// A receiver that is a regular file, which a set cannot poll, as it arrives in a message.
-fn receiver_that_is_a_file() -> IpcReceiver<String> {
-    let (carrier, carried) = channel().unwrap();
-    let file = OsIpcReceiver::from_fd(memfd(0, 0, 0).into_raw_fd());
-    carrier
-        .send(&[0], vec![OsIpcChannel::Receiver(file)], vec![])
-        .unwrap();
-    carried.recv().unwrap().to().unwrap()
-}
-
-/// The file behind a descriptor of this process, if it is open.
-fn inode(fd: c_int) -> Option<u64> {
-    let file = std::fs::metadata(format!("/proc/self/fd/{fd}")).ok()?;
-    Some(std::os::unix::fs::MetadataExt::ino(&file))
-}
-
+/// A set refuses a regular file (`epoll` cannot wait for it), and the router ends if a set refuses
+/// a receiver. No message brings one: only a socket arrives as a channel (topic
+/// `receiver-refused`).
 #[test]
-fn a_receiver_that_a_set_refuses_ends_alone() {
-    let ways: [fn(&mut OsIpcReceiverSet) -> Vec<OsIpcSelectionResult>; 2] = [
-        |set| set.select().unwrap(),
-        |set| set.try_select_timeout(Duration::from_secs(10)).unwrap(),
-    ];
-    for select in ways {
-        let (sender, receiver) = channel().unwrap();
-        let mut set = OsIpcReceiverSet::new().unwrap();
-        let honest = set.add(receiver).unwrap();
+fn a_file_does_not_arrive_as_a_receiver() {
+    let file = memfd(0, 0, 0);
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let copy = file.try_clone().unwrap().into_raw_fd();
+    assert!(set.add(OsIpcReceiver::from_fd(copy)).is_err());
 
-        let file = OsIpcReceiver::from_fd(memfd(0, 0, 0).into_raw_fd());
-        let fd = file.fd.get();
-        let file_inode = inode(fd);
-        assert!(file_inode.is_some());
-        let refused = set.add(file).unwrap();
-        // The number may be another thread's by now, but not for the same file.
-        assert_ne!(inode(fd), file_inode);
-
-        // Its end is reported once, and the other receiver goes on.
-        sender.send(b"still here", vec![], vec![]).unwrap();
-        match &select(&mut set)[..] {
-            [OsIpcSelectionResult::ChannelClosed(id)] => assert_eq!(*id, refused),
-            _ => panic!("the end of the file comes first, alone"),
-        }
-        match &select(&mut set)[..] {
-            [OsIpcSelectionResult::DataReceived(id, message)] => {
-                assert_eq!((*id, &message.data[..]), (honest, &b"still here"[..]));
-            },
-            _ => panic!("one message was sent"),
-        }
-    }
-}
-
-#[test]
-fn a_receiver_that_a_set_refuses_ends_only_its_own_route() {
-    crate::test::assert_only_its_own_route_ends(receiver_that_is_a_file());
+    let (sender, receiver) = channel().unwrap();
+    send_first(&sender, 1, &[0], &[file.as_raw_fd()]);
+    let message = receiver.recv().unwrap();
+    assert!(message.os_ipc_channels.is_empty());
+    assert!(message.to::<IpcReceiver<String>>().is_err());
 }
 
 #[test]
