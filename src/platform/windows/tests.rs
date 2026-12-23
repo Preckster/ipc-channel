@@ -23,6 +23,7 @@ use windows::Win32::Foundation::{
     CloseHandle, CompareObjectHandles, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA,
     ERROR_NOT_FOUND, HANDLE,
 };
+use windows::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE, SEC_RESERVE};
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess, GetProcessHandleCount};
 
 use super::broker::testing::{deposit_own_control_pipe, duplicate_child_end, is_in_table, Client};
@@ -32,6 +33,7 @@ use super::{
     OsIpcReceiverSet, OsIpcSelectionResult, OsIpcSender, OutOfBandMessage, WinHandle,
 };
 use crate::ipc::{self, IpcMessage, IpcReceiver, IpcSender};
+use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use crate::platform::OsIpcSharedMemory;
 use crate::test::{get_channel_name_arg, spawn_server, spawn_server_inheriting};
 
@@ -495,6 +497,123 @@ fn a_message_whose_handles_cannot_be_had_is_an_error_and_is_gone() {
     }
     // The messages that failed are gone, and the channel goes on.
     assert_eq!(receiver.recv().unwrap().data, b"last");
+}
+
+/// A section of the sender's own making, as a process that has gone wrong would offer it.
+fn section(length: u32, flags: u32) -> WinHandle {
+    let handle = unsafe {
+        CreateFileMappingA(
+            HANDLE(-1isize as *mut _),
+            None,
+            windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS(PAGE_READWRITE.0 | flags),
+            0,
+            length,
+            None,
+        )
+    };
+    WinHandle::new(handle.expect("a section"))
+}
+
+/// A message that brings `handle` as a region of `stated` bytes.
+fn send_region(sender: &OsIpcSender, handle: &WinHandle, stated: u64) {
+    let tickets = broker::deposit(vec![Transfer::Copy(handle)]).unwrap();
+    let oob = OutOfBandMessage {
+        channel_tickets: vec![],
+        shmem_tickets: vec![(tickets[0], stated)],
+        big_data_receiver_ticket: None,
+    };
+    send_with_oob_bytes(sender, b"region", &postcard::to_allocvec(&oob).unwrap());
+}
+
+/// The next message is an error, not the end of the channel, and the one after it is good.
+fn assert_refused(sender: &OsIpcSender, receiver: &OsIpcReceiver, what: &str) {
+    sender.send(b"next", vec![], vec![]).unwrap();
+    let error = receiver.recv().expect_err(what);
+    assert!(!error.channel_is_closed(), "{what}");
+    assert_eq!(receiver.recv().unwrap().data, b"next", "{what}");
+}
+
+#[test]
+fn a_region_that_is_not_as_long_as_stated_is_refused() {
+    let (sender, receiver) = channel().unwrap();
+
+    send_region(&sender, &section(4096, 0), 4096);
+    assert_eq!(
+        receiver.recv().unwrap().os_ipc_shared_memory_regions[0].len(),
+        4096
+    );
+
+    send_region(&sender, &section(4096, 0), 1 << 20);
+    assert_refused(&sender, &receiver, "shorter than stated");
+
+    send_region(&sender, &section(1 << 20, SEC_RESERVE.0), 4096);
+    assert_refused(&sender, &receiver, "only reserved");
+
+    send_region(&sender, &new_event(), 4096);
+    assert_refused(&sender, &receiver, "no section");
+
+    send_region(&sender, &section(4096, 0), MAX_SHARED_LEN as u64 + 1);
+    assert_refused(&sender, &receiver, "beyond the bound");
+}
+
+#[test]
+fn a_stated_length_of_data_beyond_the_bound_is_refused() {
+    let (sender, receiver) = channel().unwrap();
+    for stated in [MAX_MESSAGE_LEN as u64 + 1, 1 << 40] {
+        let (_rest_sender, rest_receiver) = channel().unwrap();
+        let handle = rest_receiver.reader.into_inner().handle.take();
+        let tickets = broker::deposit(vec![Transfer::Move(handle)]).unwrap();
+        let oob = OutOfBandMessage {
+            channel_tickets: vec![],
+            shmem_tickets: vec![],
+            big_data_receiver_ticket: Some((tickets[0], stated)),
+        };
+        send_with_oob_bytes(&sender, b"", &postcard::to_allocvec(&oob).unwrap());
+        assert_refused(&sender, &receiver, "beyond the bound");
+    }
+
+    // A length in the header that no sender of this library writes: nothing after it can be
+    // found, so the channel is at its end.
+    let mut header = u32::MAX.to_ne_bytes().to_vec();
+    header.extend_from_slice(&0u32.to_ne_bytes());
+    write_buf(&sender.handle, &header, AtomicMode::Atomic).unwrap();
+    assert!(receiver.recv().unwrap_err().channel_is_closed());
+}
+
+#[test]
+fn a_message_that_cannot_be_taken_leaves_the_set_alone() {
+    let (sender, receiver) = channel().unwrap();
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let id = set.add(receiver).unwrap();
+    // A channel travels with it, which nobody takes.
+    let (carried, _other) = channel().unwrap();
+    let tickets = broker::deposit(vec![Transfer::Move(carried.handle)]).unwrap();
+    let oob = OutOfBandMessage {
+        channel_tickets: vec![tickets[0]],
+        shmem_tickets: vec![([0x5A; 16], 1)],
+        big_data_receiver_ticket: None,
+    };
+    send_with_oob_bytes(&sender, b"forged", &postcard::to_allocvec(&oob).unwrap());
+    send_region(&sender, &section(4096, 0), 1 << 20);
+    sender.send(b"last", vec![], vec![]).unwrap();
+
+    let mut messages = vec![];
+    while messages.len() < 3 {
+        for result in set.select().unwrap() {
+            match result {
+                OsIpcSelectionResult::DataReceived(from, message) => {
+                    assert_eq!(from, id);
+                    messages.push(message);
+                },
+                OsIpcSelectionResult::ChannelClosed(_) => panic!("the channel is open"),
+            }
+        }
+    }
+    let last = messages.pop().unwrap();
+    assert_eq!(last.data, b"last");
+    for message in messages {
+        assert!(message.to::<()>().is_err());
+    }
 }
 
 /// Wait for a spawned process to connect to `server`, for at most [`PATIENCE`].

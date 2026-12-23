@@ -717,8 +717,8 @@ pub struct IpcMessage {
     pub(crate) data: Vec<u8>,
     pub(crate) os_ipc_channels: Vec<OsOpaqueIpcChannel>,
     pub(crate) os_ipc_shared_memory_regions: Vec<OsIpcSharedMemory>,
-    /// The message arrived without some of its descriptors: it cannot be read.
-    descriptors_lost: bool,
+    /// The message arrived in a way that cannot be read, see [`IpcMessage::unreadable`].
+    unreadable: bool,
 }
 
 impl IpcMessage {
@@ -729,12 +729,13 @@ impl IpcMessage {
             data,
             os_ipc_channels: vec![],
             os_ipc_shared_memory_regions: vec![],
-            descriptors_lost: false,
+            unreadable: false,
         }
     }
 
-    /// A message that arrived without all of its descriptors, because this process could not
-    /// take them. It holds nothing, and [`IpcMessage::to`] fails.
+    /// A message that this process could not take: a descriptor of it is missing or cannot
+    /// be used, or its lengths are not what this library sends. It holds nothing, and
+    /// [`IpcMessage::to`] fails.
     #[cfg(all(
         not(feature = "force-inprocess"),
         any(
@@ -742,13 +743,22 @@ impl IpcMessage {
             target_os = "openbsd",
             target_os = "freebsd",
             target_os = "illumos",
+            target_os = "windows",
         )
     ))]
-    pub(crate) fn descriptors_lost() -> Self {
+    pub(crate) fn unreadable() -> Self {
         Self {
-            descriptors_lost: true,
+            unreadable: true,
             ..Self::from_data(Vec::new())
         }
+    }
+
+    /// The bytes of the message, for a channel that does not deserialize them.
+    fn into_data(self) -> Result<Vec<u8>, SerDeError> {
+        if self.unreadable {
+            return Err(SerDeError(postcard::Error::SerdeDeCustom));
+        }
+        Ok(self.data)
     }
 }
 
@@ -771,7 +781,7 @@ impl IpcMessage {
             data,
             os_ipc_channels,
             os_ipc_shared_memory_regions,
-            descriptors_lost: false,
+            unreadable: false,
         }
     }
 
@@ -780,7 +790,7 @@ impl IpcMessage {
     where
         T: for<'de> Deserialize<'de> + Serialize,
     {
-        if self.descriptors_lost {
+        if self.unreadable {
             return Err(SerDeError(postcard::Error::SerdeDeCustom));
         }
         OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
@@ -959,7 +969,7 @@ impl IpcBytesReceiver {
     #[inline]
     pub fn recv(&self) -> Result<Vec<u8>, IpcError> {
         match self.os_receiver.recv() {
-            Ok(ipc_message) => Ok(ipc_message.data),
+            Ok(ipc_message) => Ok(ipc_message.into_data()?),
             Err(err) => Err(err.into()),
         }
     }
@@ -967,7 +977,7 @@ impl IpcBytesReceiver {
     /// Non-blocking receive
     pub fn try_recv(&self) -> Result<Vec<u8>, TryRecvError> {
         match self.os_receiver.try_recv() {
-            Ok(ipc_message) => Ok(ipc_message.data),
+            Ok(ipc_message) => Ok(ipc_message.into_data().map_err(IpcError::from)?),
             Err(err) => Err(err.into()),
         }
     }
