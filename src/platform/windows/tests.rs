@@ -1248,10 +1248,10 @@ fn message_mode_channel() -> (OsIpcSender, OsIpcReceiver) {
 }
 
 /// The length of a message that is longer than the buffer of a read. In message mode such a read
-/// ends with `ERROR_MORE_DATA`, and still sends a completion packet, which must find its reader.
-/// It does: for a handle that is tied to a port, `ReadFile` says `ERROR_IO_PENDING` even though the
-/// read has ended, so the reader stays in the set until the packet comes (seen on Windows Server
-/// 2022).
+/// ends with `ERROR_MORE_DATA`. For a handle that is tied to a port, `ReadFile` says
+/// `ERROR_IO_PENDING` all the same, and a completion packet comes (seen on Windows Server 2022).
+/// The set ends the receiver whether it learns of the end right after the read began or by the
+/// packet.
 const TOO_LONG: usize = 2 * PIPE_BUFFER_SIZE;
 
 fn send_too_long(sender: &OsIpcSender) {

@@ -183,13 +183,15 @@ fn assert_passed_over(packet: fn(&OsIpcReceiverSet) -> (usize, *mut OVERLAPPED))
     for status in [STATUS_SUCCESS, STATUS_CANCELLED] {
         for select in WAYS_TO_SELECT {
             ends_in_time(move || {
-                let (mut set, sender, id, _other) = set_of_one();
+                let (mut set, sender, id, other) = set_of_one();
                 post(&set, packet(&set), status);
                 assert_reports_nothing(&mut set);
                 post(&set, packet(&set), status);
                 assert_goes_on(select, &mut set, &sender, id);
                 post(&set, packet(&set), status);
                 drop(set);
+                // The pipe is open for as long as any handle to its receiving end is.
+                drop(other);
                 assert!(sender.send(b"nobody", vec![], vec![]).is_err());
             });
         }
@@ -330,6 +332,28 @@ fn packets_that_are_passed_over_do_not_lengthen_the_wait() {
         assert_goes_on(WAYS_TO_SELECT[0], &mut set, &sender, id);
         drop(set);
         drop(others);
+    });
+}
+
+/// One packet late in the wait, and none after it: only the time that is left is waited for.
+#[test]
+fn a_late_packet_that_is_passed_over_does_not_begin_the_wait_again() {
+    ends_in_time(|| {
+        let (mut set, _sender, _id, _other) = set_of_one();
+        let mut port = copy_of(set.iocp.as_raw());
+        let port = port.take_raw().0 as usize;
+        let before = Instant::now();
+        let late = thread::spawn(move || {
+            let port = WinHandle::new(HANDLE(port as _));
+            thread::sleep(Duration::from_millis(800));
+            unsafe { NtSetIoCompletion(port.as_raw(), UNKNOWN_KEY, ptr::null_mut(), 0, 0) }
+        });
+        let result = set.try_select_timeout(Duration::from_millis(1000));
+        let waited = before.elapsed();
+        assert!(matches!(result, Err(OsTrySelectError::Empty)));
+        assert!(waited >= Duration::from_millis(1000), "{waited:?}");
+        assert!(waited < Duration::from_millis(1500), "{waited:?}");
+        assert_eq!(late.join().unwrap(), 0);
     });
 }
 
