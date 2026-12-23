@@ -384,28 +384,36 @@ fn inode(fd: c_int) -> Option<u64> {
 }
 
 #[test]
-fn a_receiver_that_a_set_refuses_is_closed_and_leaves_the_set_alone() {
-    let (sender, receiver) = channel().unwrap();
-    let mut set = OsIpcReceiverSet::new().unwrap();
-    let honest = set.add(receiver).unwrap();
+fn a_receiver_that_a_set_refuses_ends_alone() {
+    let ways: [fn(&mut OsIpcReceiverSet) -> Vec<OsIpcSelectionResult>; 2] = [
+        |set| set.select().unwrap(),
+        |set| set.try_select_timeout(Duration::from_secs(10)).unwrap(),
+    ];
+    for select in ways {
+        let (sender, receiver) = channel().unwrap();
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        let honest = set.add(receiver).unwrap();
 
-    let file = OsIpcReceiver::from_fd(memfd(0, 0, 0).into_raw_fd());
-    let fd = file.fd.get();
-    let file_inode = inode(fd);
-    assert!(file_inode.is_some());
-    assert!(matches!(
-        set.add(file),
-        Err(UnixError::Errno(libc::EPERM))
-    ));
-    // The number may be another thread's by now, but not for the same file.
-    assert_ne!(inode(fd), file_inode);
+        let file = OsIpcReceiver::from_fd(memfd(0, 0, 0).into_raw_fd());
+        let fd = file.fd.get();
+        let file_inode = inode(fd);
+        assert!(file_inode.is_some());
+        let refused = set.add(file).unwrap();
+        // The number may be another thread's by now, but not for the same file.
+        assert_ne!(inode(fd), file_inode);
 
-    sender.send(b"still here", vec![], vec![]).unwrap();
-    match &set.select().unwrap()[..] {
-        [OsIpcSelectionResult::DataReceived(id, message)] => {
-            assert_eq!((*id, &message.data[..]), (honest, &b"still here"[..]));
-        },
-        _ => panic!("one message was sent"),
+        // Its end is reported once, and the other receiver goes on.
+        sender.send(b"still here", vec![], vec![]).unwrap();
+        match &select(&mut set)[..] {
+            [OsIpcSelectionResult::ChannelClosed(id)] => assert_eq!(*id, refused),
+            _ => panic!("the end of the file comes first, alone"),
+        }
+        match &select(&mut set)[..] {
+            [OsIpcSelectionResult::DataReceived(id, message)] => {
+                assert_eq!((*id, &message.data[..]), (honest, &b"still here"[..]));
+            },
+            _ => panic!("one message was sent"),
+        }
     }
 }
 

@@ -1530,7 +1530,7 @@ pub struct OsIpcReceiverSet {
     /// readers first (topic `receiver-set-drop`).
     unread: Vec<MessageReader>,
 
-    /// Readers that got closed before adding them to the set.
+    /// Readers that got closed before adding them to the set, or that the set refused.
     ///
     /// These need to report a "closed" event on the next `select()` call.
     ///
@@ -1604,17 +1604,12 @@ impl OsIpcReceiverSet {
                 );
                 self.closed_readers.push(entry_id);
             },
-            // The handle may be whatever another process put into a message. It is closed here, and
-            // the set is as it was (topic `receiver-refused`).
+            // The handle may be whatever another process put into a message, and cannot be read at
+            // all. That is the end of this receiver, and no error of the set: the next `select()`
+            // reports it (topic `receiver-refused`).
             Err(err) => {
-                win32_trace!(
-                    "[# {:?}] ReceiverSet add {:?} (refused), id {}: {:?}",
-                    self.iocp.as_raw(),
-                    reader.get_raw_handle(),
-                    entry_id,
-                    err
-                );
-                return Err(err);
+                self.ends_alone(&reader, &err);
+                self.closed_readers.push(entry_id);
             },
         };
 

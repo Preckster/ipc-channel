@@ -270,15 +270,9 @@ impl Router {
                     IpcSelectionResult::MessageReceived(id, _) if id == self.msg_wakeup_id => {
                         match self.msg_receiver.recv().unwrap() {
                             RouterMsg::AddRoute(receiver, handler) => {
-                                match self.ipc_receiver_set.add_opaque(receiver) {
-                                    Ok(new_receiver_id) => {
-                                        self.handlers.insert(new_receiver_id, handler);
-                                    },
-                                    // The receiver may be whatever another process put into a
-                                    // message. Only its own route ends, as when its channel
-                                    // closes (topic `receiver-refused`).
-                                    Err(_) => drop(handler),
-                                }
+                                let new_receiver_id =
+                                    self.ipc_receiver_set.add_opaque(receiver).unwrap();
+                                self.handlers.insert(new_receiver_id, handler);
                             },
                             RouterMsg::Shutdown(sender) => {
                                 sender

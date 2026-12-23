@@ -22,13 +22,13 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, CompareObjectHandles, DuplicateHandle, DUPLICATE_HANDLE_OPTIONS,
-    ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_QUOTA,
-    ERROR_NOT_FOUND, ERROR_NO_SYSTEM_RESOURCES, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
+    ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, ERROR_NO_SYSTEM_RESOURCES,
+    HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
-use windows::Win32::System::IO::CreateIoCompletionPort;
 use windows::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE, SEC_RESERVE};
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess, GetProcessHandleCount};
+use windows::Win32::System::IO::CreateIoCompletionPort;
 
 use super::broker::testing::{deposit_own_control_pipe, duplicate_child_end, is_in_table, Client};
 use super::broker::{self, ChildLink, Ticket, Transfer};
@@ -1184,22 +1184,17 @@ fn a_receiver_in_a_set_whose_read_ends_with_an_error_ends_alone() {
     }
 }
 
-/// Receivers that a set refuses, as another process could put them into a message: what each is,
-/// its sending end if it has one, and the error.
-fn refused_receivers() -> Vec<(
-    &'static str,
-    Option<OsIpcSender>,
-    OsIpcReceiver,
-    WIN32_ERROR,
-)> {
-    let raw = |receiver: &OsIpcReceiver| receiver.reader.borrow().handle.as_raw();
+/// A receiver that a set refuses, as another process could put it into a message, and its sending
+/// end if it has one.
+type Refused = (Option<OsIpcSender>, OsIpcReceiver);
 
-    let (write_only_sender, receiver) = channel().unwrap();
+fn without_read_access() -> Refused {
+    let (sender, receiver) = channel().unwrap();
     let mut write_only = INVALID_HANDLE_VALUE;
     unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
-            raw(&receiver),
+            receiver.reader.borrow().handle.as_raw(),
             GetCurrentProcess(),
             &mut write_only,
             FILE_GENERIC_WRITE.0,
@@ -1208,80 +1203,100 @@ fn refused_receivers() -> Vec<(
         )
     }
     .unwrap();
-    drop(receiver);
     let write_only = OsIpcReceiver::from_handle(WinHandle::new(write_only));
-
-    let (tied_sender, tied) = channel().unwrap();
-    let other_port = WinHandle::new(
-        unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 0) }.unwrap(),
-    );
-    unsafe { CreateIoCompletionPort(raw(&tied), Some(other_port.as_raw()), 1, 0) }.unwrap();
-
-    vec![
-        (
-            "a pipe that cannot be read",
-            Some(write_only_sender),
-            write_only,
-            ERROR_ACCESS_DENIED,
-        ),
-        (
-            "a pipe that is tied to another port",
-            Some(tied_sender),
-            tied,
-            ERROR_INVALID_PARAMETER,
-        ),
-        (
-            "an event",
-            None,
-            OsIpcReceiver::from_handle(new_event()),
-            ERROR_INVALID_HANDLE,
-        ),
-        (
-            "no handle",
-            None,
-            OsIpcReceiver::from_handle(WinHandle::invalid()),
-            ERROR_INVALID_PARAMETER,
-        ),
-    ]
+    (Some(sender), write_only)
 }
 
-#[test]
-fn a_receiver_that_a_set_refuses_is_closed_and_leaves_the_set_alone() {
-    ends_in_time(|| {
-        let (sender, receiver) = channel().unwrap();
-        let mut set = OsIpcReceiverSet::new().unwrap();
-        let honest = set.add(receiver).unwrap();
-        for (what, its_sender, receiver, expected) in refused_receivers() {
-            match set.add(receiver) {
-                Err(WinIpcError::WinError(error)) => {
-                    assert_eq!(error.code(), expected.to_hresult(), "{what}")
-                },
-                other => panic!("{what}: {other:?}"),
-            }
+fn tied_to_another_port() -> Refused {
+    let (sender, receiver) = channel().unwrap();
+    let handle = receiver.reader.borrow().handle.as_raw();
+    let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 0) }.unwrap();
+    let port = WinHandle::new(port);
+    unsafe { CreateIoCompletionPort(handle, Some(port.as_raw()), 1, 0) }.unwrap();
+    (Some(sender), receiver)
+}
+
+fn no_pipe() -> Refused {
+    (None, OsIpcReceiver::from_handle(new_event()))
+}
+
+fn no_handle() -> Refused {
+    (None, OsIpcReceiver::from_handle(WinHandle::invalid()))
+}
+
+/// In a set, the end of the refused receiver is reported once, its handle is closed, and the
+/// receivers before it and after it go on.
+fn assert_refused_ends_alone(refused: fn() -> Refused) {
+    for select in WAYS_TO_SELECT {
+        ends_in_time(move || {
+            let mut set = OsIpcReceiverSet::new().unwrap();
+            let (before_sender, before) = channel().unwrap();
+            let (after_sender, after) = channel().unwrap();
+            let (its_sender, receiver) = refused();
+            let before = set.add(before).unwrap();
+            let refused = set.add(receiver).unwrap();
+            let after = set.add(after).unwrap();
+
+            assert_eq!(select(&mut set), [(refused, None)]);
             if let Some(its_sender) = its_sender {
-                assert!(its_sender.send(b"nobody", vec![], vec![]).is_err(), "{what}");
+                assert!(its_sender.send(b"nobody", vec![], vec![]).is_err());
             }
-            sender.send(b"still here", vec![], vec![]).unwrap();
-            assert_eq!(
-                numbered(set.select().unwrap()),
-                [(honest, Some(b"still here".to_vec()))],
-                "{what}"
-            );
-        }
-    });
+            for (sender, id) in [(before_sender, before), (after_sender, after)] {
+                sender.send(b"still here", vec![], vec![]).unwrap();
+                assert_eq!(select(&mut set), [(id, Some(b"still here".to_vec()))]);
+            }
+        });
+    }
+}
+
+/// Route the refused receiver, after it has travelled in a message.
+fn assert_refused_ends_only_its_own_route(refused: fn() -> Refused) {
+    let (_its_sender, receiver) = refused();
+    let (carrier, carried) = channel().unwrap();
+    carrier
+        .send(&[0], vec![OsIpcChannel::Receiver(receiver)], vec![])
+        .unwrap();
+    crate::test::assert_only_its_own_route_ends(carried.recv().unwrap().to().unwrap());
 }
 
 #[test]
-fn a_receiver_that_a_set_refuses_ends_only_its_own_route() {
-    for (what, _its_sender, receiver, _) in refused_receivers() {
-        println!("{what}");
-        // As it arrives in a message.
-        let (carrier, carried) = channel().unwrap();
-        carrier
-            .send(&[0], vec![OsIpcChannel::Receiver(receiver)], vec![])
-            .unwrap();
-        crate::test::assert_only_its_own_route_ends(carried.recv().unwrap().to().unwrap());
-    }
+fn a_refused_receiver_without_read_access_ends_alone_in_a_set() {
+    assert_refused_ends_alone(without_read_access);
+}
+
+#[test]
+fn a_refused_receiver_without_read_access_ends_only_its_own_route() {
+    assert_refused_ends_only_its_own_route(without_read_access);
+}
+
+#[test]
+fn a_refused_receiver_tied_to_another_port_ends_alone_in_a_set() {
+    assert_refused_ends_alone(tied_to_another_port);
+}
+
+#[test]
+fn a_refused_receiver_tied_to_another_port_ends_only_its_own_route() {
+    assert_refused_ends_only_its_own_route(tied_to_another_port);
+}
+
+#[test]
+fn a_refused_receiver_that_is_no_pipe_ends_alone_in_a_set() {
+    assert_refused_ends_alone(no_pipe);
+}
+
+#[test]
+fn a_refused_receiver_that_is_no_pipe_ends_only_its_own_route() {
+    assert_refused_ends_only_its_own_route(no_pipe);
+}
+
+#[test]
+fn a_refused_receiver_without_a_handle_ends_alone_in_a_set() {
+    assert_refused_ends_alone(no_handle);
+}
+
+#[test]
+fn a_refused_receiver_without_a_handle_ends_only_its_own_route() {
+    assert_refused_ends_only_its_own_route(no_handle);
 }
 
 #[path = "large_send_tests.rs"]
