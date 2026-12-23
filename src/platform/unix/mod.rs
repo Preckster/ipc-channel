@@ -422,6 +422,10 @@ impl OsIpcSender {
         let (dedicated_tx, dedicated_rx) = channel()?;
         // Extract FD handle without consuming the Receiver, so the FD doesn't get closed.
         fds.push(dedicated_rx.fd.get());
+        // Our copy is closed as soon as the first fragment has taken one to the receiver: if the
+        // receiver then drops its copy, or cannot take it, the followup sends fail. While we held
+        // one they would block for ever.
+        let mut dedicated_rx = Some(dedicated_rx);
 
         // Split up the packet into fragments.
         let mut byte_position = 0;
@@ -457,6 +461,7 @@ impl OsIpcSender {
             }
 
             byte_position = end_byte_position;
+            drop(dedicated_rx.take());
         }
 
         Ok(())

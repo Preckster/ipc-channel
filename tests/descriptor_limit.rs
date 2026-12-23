@@ -85,7 +85,9 @@ fn a_message_whose_descriptors_cannot_be_taken_is_refused_whole() {
     // Small messages, and one that is sent in fragments (its last descriptor is the channel of
     // the fragments); with room for none, some and all but one of the descriptors.
     for bytes in [10, 4 * 1024 * 1024] {
-        for room in [0, 2, 4] {
+        // All but one of them: a small message brings 3 senders and 1 region, a large one the
+        // channel of its fragments too.
+        for room in [0, 2, if bytes < 1024 { 3 } else { 4 }] {
             let big = message(bytes);
             let to = sender.clone();
             // A large send waits for the receiver to read, so it has a thread of its own.
@@ -98,9 +100,9 @@ fn a_message_whose_descriptors_cannot_be_taken_is_refused_whole() {
                 "room {room}, {bytes} bytes: {:?}",
                 received.map(|_| "a message")
             );
-            let sent = send.join().unwrap();
+            // The sender of a large message is told that the rest of it has nowhere to go.
+            assert_eq!(send.join().unwrap(), bytes < 1024);
             if bytes < 1024 {
-                assert!(sent);
                 // What arrived of it was closed again.
                 assert_eq!(descriptors(), before);
             }
@@ -108,7 +110,10 @@ fn a_message_whose_descriptors_cannot_be_taken_is_refused_whole() {
             // The channel is in step: the next message arrives whole.
             sender.send(message(10)).unwrap();
             let (data, senders, shared) = receiver.recv().unwrap();
-            assert_eq!((data.len(), senders.len(), &*shared), (10, 3, &b"shared"[..]));
+            assert_eq!(
+                (data.len(), senders.len(), &*shared),
+                (10, 3, &b"shared"[..])
+            );
         }
     }
 
