@@ -284,6 +284,52 @@ fn lengths_and_packets_that_do_not_fit_are_refused() {
     assert_refused(&sender, &receiver, "a channel that cannot be read");
 }
 
+/// A first fragment of a longer message, with the channel that the rest is to come through.
+fn start_long_message(sender: &OsIpcSender) -> OsIpcSender {
+    let (rest_sender, rest_receiver) = channel().unwrap();
+    send_first(sender, 100, b"first", &[rest_receiver.fd.get()]);
+    rest_sender
+}
+
+#[test]
+fn a_rest_channel_that_closes_early_is_refused() {
+    let (sender, receiver) = channel().unwrap();
+    drop(start_long_message(&sender));
+    assert_refused(&sender, &receiver, "a closed channel for the rest");
+}
+
+#[test]
+fn an_empty_packet_for_the_rest_is_refused() {
+    let (sender, receiver) = channel().unwrap();
+    let rest_sender = start_long_message(&sender);
+    send_packet(&rest_sender, &[], &[]);
+    assert_refused(&sender, &receiver, "an empty packet for the rest");
+}
+
+#[test]
+fn a_rest_channel_that_closes_early_leaves_its_receiver_in_the_set() {
+    let (sender, receiver) = channel().unwrap();
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let id = set.add(receiver).unwrap();
+    drop(start_long_message(&sender));
+    sender.send(b"next", vec![], vec![]).unwrap();
+
+    let mut messages = Vec::new();
+    while messages.len() < 2 {
+        for result in set.select().unwrap() {
+            match result {
+                OsIpcSelectionResult::DataReceived(from, message) => {
+                    assert_eq!(from, id);
+                    messages.push(message);
+                },
+                OsIpcSelectionResult::ChannelClosed(_) => panic!("the receiver was closed"),
+            }
+        }
+    }
+    assert_eq!(messages[1].data, b"next");
+    assert!(messages.remove(0).to::<()>().is_err());
+}
+
 #[test]
 fn a_receiver_that_cannot_be_read_leaves_the_set_alone() {
     let listening = unsafe { libc::socket(libc::AF_UNIX, SOCK_SEQPACKET | SOCK_FLAGS, 0) };

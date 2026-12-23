@@ -1125,7 +1125,7 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
 
         let mut cmsg = UnixCmsg::new(&mut iovec)?;
 
-        // The socket keeps the bounds of packets: one read is the whole first fragment.
+        // On Linux one read is the whole first fragment. FreeBSD can return less: not supported.
         let bytes_read = cmsg.recv(fd, blocking_mode)?;
 
         // Only `SCM_RIGHTS` brings the message's descriptors. A sender that made this socket
@@ -1240,10 +1240,14 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
 
         match result.cmp(&0) {
             cmp::Ordering::Greater => continue,
-            cmp::Ordering::Equal => return Err(UnixError::ChannelClosed),
-            // The channel is one that the sender made: what is wrong with it is wrong with
-            // this message only.
-            cmp::Ordering::Less => return Ok(IpcMessage::unreadable()),
+            cmp::Ordering::Less
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted =>
+            {
+                continue
+            },
+            // The channel is one that the sender made: what is wrong with it, its early end
+            // too, is wrong with this message only.
+            cmp::Ordering::Equal | cmp::Ordering::Less => return Ok(IpcMessage::unreadable()),
         }
     }
 
