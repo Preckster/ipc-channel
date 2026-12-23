@@ -15,6 +15,7 @@
 
 use std::time::Duration;
 
+use windows::core::HRESULT;
 use windows::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_SAME_ACCESS, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
@@ -57,7 +58,10 @@ fn queued(port: &WinHandle) -> Vec<usize> {
         };
         if overlapped.is_null() {
             // Nothing is there, and not some other failure of the question.
-            assert_eq!(result.unwrap_err().code(), WAIT_TIMEOUT.to_hresult());
+            assert_eq!(
+                result.unwrap_err().code(),
+                HRESULT::from_win32(WAIT_TIMEOUT.0)
+            );
             return addresses;
         }
         addresses.push(overlapped as usize);
