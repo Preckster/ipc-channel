@@ -4,7 +4,7 @@
 use super::*;
 use crate::ipc::{IpcBytesReceiver, IpcReceiver, IpcSharedMemory};
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 const HEADER: usize = 2 * mem::size_of::<usize>();
 
@@ -365,6 +365,23 @@ fn a_receiver_that_cannot_be_read_leaves_the_set_alone() {
             }
         }
     }
+}
+
+/// A set refuses a regular file (`epoll` cannot wait for it), and the router ends if a set refuses
+/// a receiver. No message brings one: only a socket arrives as a channel (topic
+/// `receiver-refused`).
+#[test]
+fn a_file_does_not_arrive_as_a_receiver() {
+    let file = memfd(0, 0, 0);
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let copy = file.try_clone().unwrap().into_raw_fd();
+    assert!(set.add(OsIpcReceiver::from_fd(copy)).is_err());
+
+    let (sender, receiver) = channel().unwrap();
+    send_first(&sender, 1, &[0], &[file.as_raw_fd()]);
+    let message = receiver.recv().unwrap();
+    assert!(message.os_ipc_channels.is_empty());
+    assert!(message.to::<IpcReceiver<String>>().is_err());
 }
 
 #[test]
