@@ -10,6 +10,7 @@
 //! ipc-channel's tests of `recover_handles`, which opened the other process; nothing does that
 //! any more.
 
+use std::cell::Cell;
 use std::io;
 use std::mem;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, CompareObjectHandles, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA,
-    ERROR_NOT_FOUND, HANDLE,
+    ERROR_NOT_FOUND, ERROR_NO_SYSTEM_RESOURCES, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE, SEC_RESERVE};
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess, GetProcessHandleCount};
@@ -875,6 +876,81 @@ fn a_message_that_comes_as_its_read_is_given_up_is_not_lost() {
     sender.send(b"second", vec![], vec![]).unwrap();
     assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"first");
     assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"second");
+}
+
+thread_local! {
+    /// Whether the next read that begins on this thread gets no event.
+    static NO_READ_EVENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Called where a read makes its event.
+pub(super) fn fail_read_event_if_asked() -> windows::core::Result<()> {
+    if NO_READ_EVENT.replace(false) {
+        return Err(ERROR_NO_SYSTEM_RESOURCES.into());
+    }
+    Ok(())
+}
+
+/// Read with `receive` while no event can be made. The receiver must keep its handle and exactly
+/// the bytes `buffered`.
+fn assert_unharmed_without_an_event(
+    receiver: &OsIpcReceiver,
+    receive: impl FnOnce(&OsIpcReceiver) -> Result<IpcMessage, super::WinIpcError>,
+    buffered: &[u8],
+) {
+    let handle = receiver.reader.borrow().handle.as_raw();
+    assert_ne!(handle, INVALID_HANDLE_VALUE);
+    NO_READ_EVENT.set(true);
+    match receive(receiver) {
+        Err(super::WinIpcError::WinError(error)) => {
+            assert_eq!(error.code(), ERROR_NO_SYSTEM_RESOURCES.to_hresult())
+        },
+        Err(error) => panic!("another error: {error:?}"),
+        Ok(_) => panic!("a message came without a read"),
+    }
+    assert!(!NO_READ_EVENT.get(), "no read began");
+    let reader = receiver.reader.borrow();
+    assert!(reader.r#async.is_none());
+    // The length first: beyond the right one, the memory may not be initialised.
+    assert_eq!(reader.read_buf.len(), buffered.len());
+    assert_eq!(reader.read_buf, buffered);
+    assert_eq!(reader.handle.as_raw(), handle);
+}
+
+#[test]
+fn a_read_that_gets_no_event_leaves_its_receiver_as_it_was() {
+    let (sender, receiver) = channel().unwrap();
+    // The bytes of this message stay in the memory of the buffer, beyond its length.
+    sender.send(b"first", vec![], vec![]).unwrap();
+    assert_eq!(receiver.recv().unwrap().data, b"first");
+
+    assert_unharmed_without_an_event(&receiver, |r| r.recv(), b"");
+    assert_unharmed_without_an_event(&receiver, |r| r.try_recv(), b"");
+    assert_unharmed_without_an_event(&receiver, |r| r.try_recv_timeout(PATIENCE), b"");
+
+    sender.send(b"second", vec![], vec![]).unwrap();
+    assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"second");
+}
+
+#[test]
+fn a_read_that_gets_no_event_keeps_the_part_of_a_message_that_has_come() {
+    let (sender, receiver) = channel().unwrap();
+    // The two lengths of the header, and the data.
+    let mut message = 4u32.to_ne_bytes().to_vec();
+    message.extend_from_slice(&0u32.to_ne_bytes());
+    message.extend_from_slice(b"data");
+    let (part, rest) = message.split_at(10);
+
+    write_buf(&sender.handle, part, AtomicMode::Atomic).unwrap();
+    {
+        let mut reader = receiver.reader.borrow_mut();
+        reader.start_read().unwrap();
+        reader.fetch_async_result(super::BlockingMode::Blocking).unwrap();
+    }
+    assert_unharmed_without_an_event(&receiver, |r| r.recv(), part);
+
+    write_buf(&sender.handle, rest, AtomicMode::Atomic).unwrap();
+    assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"data");
 }
 
 /// Run `test` on a thread of its own, and fail if it has not ended after five seconds. A set
