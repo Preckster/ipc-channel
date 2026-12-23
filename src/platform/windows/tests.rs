@@ -20,19 +20,26 @@ use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use windows::core::PCSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, CompareObjectHandles, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA,
-    ERROR_NOT_FOUND, ERROR_NO_SYSTEM_RESOURCES, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, CompareObjectHandles, DuplicateHandle, DUPLICATE_HANDLE_OPTIONS,
+    ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, ERROR_NO_SYSTEM_RESOURCES,
+    HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_OVERLAPPED, FILE_GENERIC_WRITE, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE, SEC_RESERVE};
+use windows::Win32::System::Pipes::{CreateNamedPipeA, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE};
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess, GetProcessHandleCount};
+use windows::Win32::System::IO::CreateIoCompletionPort;
 
 use super::broker::testing::{deposit_own_control_pipe, duplicate_child_end, is_in_table, Client};
 use super::broker::{self, ChildLink, Ticket, Transfer};
 use super::{
-    channel, write_buf, AtomicMode, MessageHeader, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
-    OsIpcReceiverSet, OsIpcSelectionResult, OsIpcSender, OsTrySelectError, OutOfBandMessage,
-    WinHandle, WinIpcError,
+    channel, make_pipe_id, make_pipe_name, write_buf, AtomicMode, MessageHeader, OsIpcChannel,
+    OsIpcOneShotServer, OsIpcReceiver, OsIpcReceiverSet, OsIpcSelectionResult, OsIpcSender,
+    OsTrySelectError, OutOfBandMessage, WinHandle, WinIpcError, PIPE_BUFFER_SIZE,
 };
 use crate::ipc::{self, IpcMessage, IpcReceiver, IpcSender};
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
@@ -1178,6 +1185,194 @@ fn a_receiver_in_a_set_whose_read_ends_with_an_error_ends_alone() {
         ends_in_time(move || {
             // A read that is cancelled ends with `ERROR_OPERATION_ABORTED`.
             assert_ends_alone(select, |set, _| set.readers[0].issue_async_cancel(), None);
+        });
+    }
+}
+
+/// A receiver that a set refuses, as another process could put it into a message, and its sending
+/// end if it has one.
+type Refused = (Option<OsIpcSender>, OsIpcReceiver);
+
+fn without_read_access() -> Refused {
+    let (sender, receiver) = channel().unwrap();
+    let mut write_only = INVALID_HANDLE_VALUE;
+    unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            receiver.reader.borrow().handle.as_raw(),
+            GetCurrentProcess(),
+            &mut write_only,
+            FILE_GENERIC_WRITE.0,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+    }
+    .unwrap();
+    let write_only = OsIpcReceiver::from_handle(WinHandle::new(write_only));
+    (Some(sender), write_only)
+}
+
+fn tied_to_another_port() -> Refused {
+    let (sender, receiver) = channel().unwrap();
+    let handle = receiver.reader.borrow().handle.as_raw();
+    let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 0) }.unwrap();
+    let port = WinHandle::new(port);
+    unsafe { CreateIoCompletionPort(handle, Some(port.as_raw()), 1, 0) }.unwrap();
+    (Some(sender), receiver)
+}
+
+fn no_pipe() -> Refused {
+    (None, OsIpcReceiver::from_handle(new_event()))
+}
+
+fn no_handle() -> Refused {
+    (None, OsIpcReceiver::from_handle(WinHandle::invalid()))
+}
+
+/// A channel over a pipe in message mode, which this library never makes but another process can.
+/// There is room for some messages of `TOO_LONG` in it, so that a write does not wait.
+fn message_mode_channel() -> (OsIpcSender, OsIpcReceiver) {
+    let name = make_pipe_name(&make_pipe_id());
+    let pipe = unsafe {
+        CreateNamedPipeA(
+            PCSTR::from_raw(name.as_ptr() as *const u8),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
+            1,
+            0,
+            4 * TOO_LONG as u32,
+            0,
+            None,
+        )
+    }
+    .unwrap();
+    let receiver = OsIpcReceiver::from_handle(WinHandle::new(pipe));
+    (OsIpcSender::connect_named(&name).unwrap(), receiver)
+}
+
+/// The length of a message that is longer than the buffer of a read. In message mode such a read
+/// ends with `ERROR_MORE_DATA`, and still sends a completion packet, which must find its reader.
+/// It does: for a handle that is tied to a port, `ReadFile` says `ERROR_IO_PENDING` even though the
+/// read has ended, so the reader stays in the set until the packet comes (seen on Windows Server
+/// 2022).
+const TOO_LONG: usize = 2 * PIPE_BUFFER_SIZE;
+
+fn send_too_long(sender: &OsIpcSender) {
+    write_buf(&sender.handle, &vec![0; TOO_LONG], AtomicMode::Atomic).unwrap();
+}
+
+fn with_a_message_too_long() -> Refused {
+    let (sender, receiver) = message_mode_channel();
+    send_too_long(&sender);
+    (Some(sender), receiver)
+}
+
+/// In a set, the end of the refused receiver is reported once, its handle is closed, and the
+/// receivers before it and after it go on.
+fn assert_refused_ends_alone(refused: fn() -> Refused) {
+    for select in WAYS_TO_SELECT {
+        ends_in_time(move || {
+            let mut set = OsIpcReceiverSet::new().unwrap();
+            let (before_sender, before) = channel().unwrap();
+            let (after_sender, after) = channel().unwrap();
+            let (its_sender, receiver) = refused();
+            let before = set.add(before).unwrap();
+            let refused = set.add(receiver).unwrap();
+            let after = set.add(after).unwrap();
+
+            assert_eq!(select(&mut set), [(refused, None)]);
+            if let Some(its_sender) = its_sender {
+                assert!(its_sender.send(b"nobody", vec![], vec![]).is_err());
+            }
+            for (sender, id) in [(&before_sender, before), (&after_sender, after)] {
+                sender.send(b"still here", vec![], vec![]).unwrap();
+                assert_eq!(select(&mut set), [(id, Some(b"still here".to_vec()))]);
+            }
+        });
+    }
+}
+
+/// Route the refused receiver, after it has travelled in a message.
+fn assert_refused_ends_only_its_own_route(refused: fn() -> Refused) {
+    let (_its_sender, receiver) = refused();
+    let (carrier, carried) = channel().unwrap();
+    carrier
+        .send(&[0], vec![OsIpcChannel::Receiver(receiver)], vec![])
+        .unwrap();
+    crate::test::assert_only_its_own_route_ends(carried.recv().unwrap().to().unwrap());
+}
+
+#[test]
+fn a_refused_receiver_without_read_access_ends_alone_in_a_set() {
+    assert_refused_ends_alone(without_read_access);
+}
+
+#[test]
+fn a_refused_receiver_without_read_access_ends_only_its_own_route() {
+    assert_refused_ends_only_its_own_route(without_read_access);
+}
+
+#[test]
+fn a_refused_receiver_tied_to_another_port_ends_alone_in_a_set() {
+    assert_refused_ends_alone(tied_to_another_port);
+}
+
+#[test]
+fn a_refused_receiver_tied_to_another_port_ends_only_its_own_route() {
+    assert_refused_ends_only_its_own_route(tied_to_another_port);
+}
+
+#[test]
+fn a_refused_receiver_that_is_no_pipe_ends_alone_in_a_set() {
+    assert_refused_ends_alone(no_pipe);
+}
+
+#[test]
+fn a_refused_receiver_that_is_no_pipe_ends_only_its_own_route() {
+    assert_refused_ends_only_its_own_route(no_pipe);
+}
+
+#[test]
+fn a_refused_receiver_without_a_handle_ends_alone_in_a_set() {
+    assert_refused_ends_alone(no_handle);
+}
+
+#[test]
+fn a_refused_receiver_without_a_handle_ends_only_its_own_route() {
+    assert_refused_ends_only_its_own_route(no_handle);
+}
+
+#[test]
+fn a_refused_receiver_with_a_message_too_long_ends_alone_in_a_set() {
+    assert_refused_ends_alone(with_a_message_too_long);
+}
+
+#[test]
+fn a_refused_receiver_with_a_message_too_long_ends_only_its_own_route() {
+    assert_refused_ends_only_its_own_route(with_a_message_too_long);
+}
+
+/// The same when the message too long is met by the read that `select` begins.
+#[test]
+fn a_receiver_in_a_set_whose_next_message_is_too_long_ends_alone() {
+    for select in WAYS_TO_SELECT {
+        ends_in_time(move || {
+            let mut set = OsIpcReceiverSet::new().unwrap();
+            let (first_sender, first) = message_mode_channel();
+            let (second_sender, second) = channel().unwrap();
+            let first = set.add(first).unwrap();
+            let second = set.add(second).unwrap();
+
+            first_sender.send(b"kept", vec![], vec![]).unwrap();
+            send_too_long(&first_sender);
+            let mut reported = vec![];
+            while reported.last() != Some(&(first, None)) {
+                reported.extend(select(&mut set));
+            }
+            assert_eq!(reported, [(first, Some(b"kept".to_vec())), (first, None)]);
+
+            second_sender.send(b"next", vec![], vec![]).unwrap();
+            assert_eq!(select(&mut set), [(second, Some(b"next".to_vec()))]);
         });
     }
 }

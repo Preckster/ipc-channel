@@ -8,7 +8,7 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
-// `large-send`, `receiver-set-drop`, `read-event` and `transit-bound`.
+// `large-send`, `receiver-set-drop`, `read-event`, `receiver-refused` and `transit-bound`.
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use postcard;
@@ -1547,7 +1547,7 @@ pub struct OsIpcReceiverSet {
     /// readers first (topic `receiver-set-drop`).
     unread: Vec<MessageReader>,
 
-    /// Readers that got closed before adding them to the set.
+    /// Readers that got closed before adding them to the set, or that the set refused.
     ///
     /// These need to report a "closed" event on the next `select()` call.
     ///
@@ -1596,6 +1596,29 @@ impl OsIpcReceiverSet {
 
         let entry_id = self.incrementor.next().unwrap();
 
+        // The handle may be whatever another process put into a message, and cannot be read at
+        // all. That is the end of this receiver, and no error of the set: the next `select()`
+        // reports it (topic `receiver-refused`).
+        if let Err(err) = self.add_reader(&mut reader, entry_id) {
+            self.ends_alone(&reader, &err);
+            self.closed_readers.push(entry_id);
+        }
+
+        Ok(entry_id)
+    }
+
+    /// Like `add`, but a refusal is an error. For a receiver that this process made itself, and
+    /// without which the set is of no use (topic `receiver-refused`).
+    pub(crate) fn add_own(&mut self, receiver: OsIpcReceiver) -> Result<u64, WinIpcError> {
+        let mut reader = receiver.reader.into_inner();
+        let entry_id = self.incrementor.next().unwrap();
+        self.add_reader(&mut reader, entry_id)?;
+        Ok(entry_id)
+    }
+
+    /// Take the reader into the set. With an error it stays with the caller, and no read of it is
+    /// in flight.
+    fn add_reader(&mut self, reader: &mut MessageReader, entry_id: u64) -> Result<(), WinIpcError> {
         match reader.add_to_iocp(&self.iocp, entry_id) {
             Ok(()) => {
                 win32_trace!(
@@ -1605,9 +1628,9 @@ impl OsIpcReceiverSet {
                     entry_id
                 );
                 if reader.r#async.is_some() {
-                    self.readers.push(reader);
+                    self.readers.push(reader.take());
                 } else {
-                    self.unread.push(reader);
+                    self.unread.push(reader.take());
                 }
             },
             Err(WinIpcError::ChannelClosed) => {
@@ -1624,7 +1647,7 @@ impl OsIpcReceiverSet {
             Err(err) => return Err(err),
         };
 
-        Ok(entry_id)
+        Ok(())
     }
 
     /// Conclude an async read operation on any of the receivers in the set.
