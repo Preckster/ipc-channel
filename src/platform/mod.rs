@@ -9,6 +9,8 @@
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topic `broker-handles`.
 
+mod limits;
+
 #[cfg(all(
     not(feature = "force-inprocess"),
     any(

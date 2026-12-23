@@ -8,9 +8,10 @@
 // except according to those terms.
 
 use crate::ipc::IpcMessage;
+use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use libc::{
-    self, cmsghdr, linger, CMSG_DATA, CMSG_LEN, CMSG_SPACE, MAP_FAILED, MAP_SHARED, MSG_EOR,
-    PROT_READ, PROT_WRITE, SOCK_SEQPACKET, SOL_SOCKET,
+    self, cmsghdr, linger, CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_NXTHDR, CMSG_SPACE, MAP_FAILED,
+    MAP_SHARED, MSG_EOR, PROT_READ, PROT_WRITE, SOCK_SEQPACKET, SOL_SOCKET,
 };
 use libc::{c_char, c_int, c_void, getsockopt, SO_LINGER, S_IFMT, S_IFSOCK};
 use libc::{iovec, msghdr, off_t, recvmsg, sendmsg};
@@ -39,7 +40,16 @@ use std::time::{Duration, UNIX_EPOCH};
 use tempfile::{Builder, TempDir};
 use thiserror::Error;
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod sealed;
+#[cfg(all(test, target_os = "linux"))]
+mod untrusted_tests;
+
 const MAX_FDS_IN_CMSG: u32 = 64;
+
+/// Linux's control message of `SO_PASSPIDFD`, which `libc` does not name. No other system
+/// gives this number to a message of a socket of this kind.
+const SCM_PIDFD: c_int = if cfg!(target_os = "linux") { 4 } else { -1 };
 
 // The value of SO_SNDBUF is not the size we are actually allowed to use...
 // Empirically, we have to deduct 32 bytes from that on Linux.
@@ -595,9 +605,6 @@ impl OsIpcReceiverSet {
     fn selection_results(&mut self) -> Result<Vec<OsIpcSelectionResult>, OsTrySelectError> {
         let mut selection_results = Vec::new();
         for event in self.events.iter() {
-            // We only register this `Poll` for readable events.
-            assert!(event.is_readable());
-
             let event_token = event.token();
             let poll_entry = *self
                 .pollfds
@@ -611,7 +618,15 @@ impl OsIpcReceiverSet {
                             ipc_message,
                         ));
                     },
-                    Err(err) if err.channel_is_closed() => {
+                    Err(UnixError::Errno(code)) if code == EWOULDBLOCK => {
+                        // We tried to read another message from the file descriptor and
+                        // it would have blocked, so we have exhausted all of the data
+                        // pending to read.
+                        break;
+                    },
+                    // Closed, or a descriptor that cannot be read at all: it is whatever its
+                    // sender put into a message, and only its own place in the set ends.
+                    Err(_) => {
                         self.pollfds.remove(&event_token).unwrap();
                         self.poll
                             .registry()
@@ -624,13 +639,6 @@ impl OsIpcReceiverSet {
                         selection_results.push(OsIpcSelectionResult::ChannelClosed(poll_entry.id));
                         break;
                     },
-                    Err(UnixError::Errno(code)) if code == EWOULDBLOCK => {
-                        // We tried to read another message from the file descriptor and
-                        // it would have blocked, so we have exhausted all of the data
-                        // pending to read.
-                        break;
-                    },
-                    Err(e) => return Err(OsTrySelectError::IoError(e)),
                 }
             }
         }
@@ -833,17 +841,15 @@ impl BackingStore {
         self.fd
     }
 
-    pub unsafe fn map_file(&self, length: Option<size_t>) -> (*mut u8, size_t) {
-        let length = length.unwrap_or_else(|| {
-            let mut st = mem::MaybeUninit::uninit();
-            if libc::fstat(self.fd, st.as_mut_ptr()) != 0 {
-                panic!("error stating fd {}: {}", self.fd, UnixError::last());
-            }
-            st.assume_init().st_size as size_t
-        });
+    /// Map `length` bytes of a region that this process made or has mapped before.
+    pub unsafe fn map_file(&self, length: size_t) -> *mut u8 {
+        self.try_map_file(length).expect("mapping shared memory")
+    }
+
+    pub unsafe fn try_map_file(&self, length: size_t) -> Option<*mut u8> {
         if length == 0 {
             // This will cause `mmap` to fail, so handle it explicitly.
-            return (ptr::null_mut(), length);
+            return Some(ptr::null_mut());
         }
         let address = libc::mmap(
             ptr::null_mut(),
@@ -853,9 +859,25 @@ impl BackingStore {
             self.fd,
             0,
         );
-        assert!(!address.is_null());
-        assert!(address != MAP_FAILED);
-        (address as *mut u8, length)
+        (address != MAP_FAILED).then_some(address as *mut u8)
+    }
+
+    /// The size of the region that a message brought, if it can be relied on.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn size_of_received(&self) -> Option<size_t> {
+        sealed::size_of_received(self.fd)
+    }
+
+    /// These systems have no seals: the sender is trusted.
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    fn size_of_received(&self) -> Option<size_t> {
+        let mut st = mem::MaybeUninit::<libc::stat>::uninit();
+        unsafe {
+            if libc::fstat(self.fd, st.as_mut_ptr()) != 0 {
+                return None;
+            }
+            size_t::try_from(st.assume_init().st_size).ok()
+        }
     }
 }
 
@@ -892,7 +914,7 @@ impl Clone for OsIpcSharedMemory {
     fn clone(&self) -> OsIpcSharedMemory {
         unsafe {
             let store = BackingStore::from_fd(libc::dup(self.store.fd()));
-            let (address, _) = store.map_file(Some(self.length));
+            let address = store.map_file(self.length);
             OsIpcSharedMemory::from_raw_parts(address, self.length, store)
         }
     }
@@ -915,6 +937,9 @@ impl Deref for OsIpcSharedMemory {
 
     #[inline]
     fn deref(&self) -> &[u8] {
+        if self.ptr.is_null() {
+            return &[];
+        }
         unsafe { slice::from_raw_parts(self.ptr, self.length) }
     }
 }
@@ -927,6 +952,9 @@ impl OsIpcSharedMemory {
     /// and serializing/deserializing only once.
     #[inline]
     pub unsafe fn deref_mut(&mut self) -> &mut [u8] {
+        if self.ptr.is_null() {
+            return &mut [];
+        }
         unsafe { slice::from_raw_parts_mut(self.ptr, self.length) }
     }
 
@@ -944,18 +972,22 @@ impl OsIpcSharedMemory {
         OsIpcSharedMemory { ptr, length, store }
     }
 
-    unsafe fn from_fd(fd: c_int) -> OsIpcSharedMemory {
+    /// The region that arrived as `fd`, which is closed if the region cannot be used.
+    unsafe fn from_fd(fd: c_int) -> Option<OsIpcSharedMemory> {
         let store = BackingStore::from_fd(fd);
-        let (ptr, length) = store.map_file(None);
-        OsIpcSharedMemory::from_raw_parts(ptr, length, store)
+        let length = store
+            .size_of_received()
+            .filter(|&length| length <= MAX_SHARED_LEN)?;
+        let ptr = store.try_map_file(length)?;
+        Some(OsIpcSharedMemory::from_raw_parts(ptr, length, store))
     }
 
     pub fn from_byte(byte: u8, length: usize) -> OsIpcSharedMemory {
         unsafe {
             let store = BackingStore::new(length);
-            let (address, _) = store.map_file(Some(length));
-            for element in slice::from_raw_parts_mut(address, length) {
-                *element = byte;
+            let address = store.map_file(length);
+            if length != 0 {
+                ptr::write_bytes(address, byte, length);
             }
             OsIpcSharedMemory::from_raw_parts(address, length, store)
         }
@@ -964,8 +996,10 @@ impl OsIpcSharedMemory {
     pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
         unsafe {
             let store = BackingStore::new(bytes.len());
-            let (address, _) = store.map_file(Some(bytes.len()));
-            ptr::copy_nonoverlapping(bytes.as_ptr(), address, bytes.len());
+            let address = store.map_file(bytes.len());
+            if !bytes.is_empty() {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), address, bytes.len());
+            }
             OsIpcSharedMemory::from_raw_parts(address, bytes.len(), store)
         }
     }
@@ -1055,8 +1089,10 @@ enum BlockingMode {
 #[allow(clippy::uninit_vec, clippy::type_complexity)]
 fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError> {
     let (mut channels, mut shared_memory_regions) = (Vec::new(), Vec::new());
-    // Whether the kernel could not give this process every descriptor of the message.
-    let mut descriptors_lost = false;
+    // Whether the message is one that cannot be read: a descriptor of it is missing or
+    // cannot be used, or its lengths are not what this library sends.
+    let mut unreadable = false;
+    let mut shared_length = 0usize;
 
     // First fragments begins with a header recording the total data length.
     //
@@ -1070,88 +1106,76 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
         main_data_buffer.set_len(OsIpcSender::get_max_fragment_size());
 
         let mut fragment_size: usize = 0;
+        let header_size = mem::size_of_val(&fragment_size) + mem::size_of_val(&total_size);
 
-        let mut bytes_read: usize = 0;
+        let mut iovec = [
+            iovec {
+                iov_base: &mut fragment_size as *mut _ as *mut c_void,
+                iov_len: mem::size_of_val(&fragment_size),
+            },
+            iovec {
+                iov_base: &mut total_size as *mut _ as *mut c_void,
+                iov_len: mem::size_of_val(&total_size),
+            },
+            iovec {
+                iov_base: main_data_buffer.as_mut_ptr() as *mut c_void,
+                iov_len: main_data_buffer.len(),
+            },
+        ];
 
-        let mut blocking_mode = blocking_mode;
+        let mut cmsg = UnixCmsg::new(&mut iovec)?;
 
-        loop {
-            let mut iovec = [
-                iovec {
-                    iov_base: &mut fragment_size as *mut _ as *mut c_void,
-                    iov_len: mem::size_of_val(&fragment_size),
-                },
-                iovec {
-                    iov_base: &mut total_size as *mut _ as *mut c_void,
-                    iov_len: mem::size_of_val(&total_size),
-                },
-                iovec {
-                    iov_base: main_data_buffer.as_mut_ptr() as *mut c_void,
-                    iov_len: main_data_buffer.len(),
-                },
-            ];
+        // The socket keeps the bounds of packets: one read is the whole first fragment.
+        let bytes_read = cmsg.recv(fd, blocking_mode)?;
 
-            let mut iovec: &mut [iovec] = &mut iovec;
-
-            let mut offset = bytes_read;
-            while offset > 0 {
-                let change = offset.min(iovec[0].iov_len);
-                iovec[0].iov_base = iovec[0].iov_base.offset(change.try_into().unwrap());
-                iovec[0].iov_len -= change;
-                offset -= change;
-
-                if iovec[0].iov_len == 0 {
-                    iovec = &mut iovec[1..];
+        // Only `SCM_RIGHTS` brings the message's descriptors. A sender that made this socket
+        // can have set options on it that add other control data, of which a process's number
+        // or a user's would be taken for descriptors.
+        let mut control = CMSG_FIRSTHDR(&cmsg.msghdr);
+        while !control.is_null() {
+            let fds = CMSG_DATA(control) as *const c_int;
+            let count =
+                ((*control).cmsg_len as usize - CMSG_LEN(0) as usize) / mem::size_of::<c_int>();
+            if (*control).cmsg_level == SOL_SOCKET && (*control).cmsg_type == libc::SCM_RIGHTS {
+                for index in 0..count {
+                    let fd = fds.add(index).read_unaligned();
+                    if is_socket(fd) {
+                        channels.push(OsOpaqueIpcChannel::from_fd(fd));
+                        continue;
+                    }
+                    match OsIpcSharedMemory::from_fd(fd) {
+                        Some(region) => {
+                            shared_length = shared_length.saturating_add(region.length);
+                            shared_memory_regions.push(region);
+                        },
+                        None => unreadable = true,
+                    }
                 }
+            } else if (*control).cmsg_level == SOL_SOCKET && (*control).cmsg_type == SCM_PIDFD {
+                // A descriptor too, which nobody asked for.
+                libc::close(fds.read_unaligned());
             }
-
-            let mut cmsg = UnixCmsg::new(iovec)?;
-
-            bytes_read += cmsg.recv(fd, blocking_mode).inspect_err(|_| {
-                assert_eq!(bytes_read, 0);
-            })?;
-
-            let cmsg_fds = CMSG_DATA(cmsg.cmsg_buffer) as *const c_int;
-            let cmsg_length = cmsg.msghdr.msg_controllen;
-            let channel_length = if cmsg_length == 0 {
-                0
-            } else {
-                // The control header is followed by an array of FDs. The size of the control header is
-                // determined by CMSG_SPACE. (On Linux this would the same as CMSG_ALIGN, but that isn't
-                // exposed by libc. CMSG_SPACE(0) is the portable version of that.)
-                (cmsg.cmsg_len() - CMSG_SPACE(0) as size_t) / mem::size_of::<c_int>()
-            };
-            for index in 0..channel_length {
-                let fd = *cmsg_fds.add(index);
-                if is_socket(fd) {
-                    channels.push(OsOpaqueIpcChannel::from_fd(fd));
-                    continue;
-                }
-                shared_memory_regions.push(OsIpcSharedMemory::from_fd(fd));
-            }
-            // The kernel cuts the control data short, and closes what is left over, when this
-            // process is at its limit on open descriptors (`EMFILE` is not reported).
-            descriptors_lost |= cmsg.msghdr.msg_flags & libc::MSG_CTRUNC != 0;
-
-            if bytes_read >= mem::size_of_val(&fragment_size) && bytes_read == fragment_size {
-                break;
-            }
-
-            // Block on subsequent reads, to avoid returning mid-fragment
-            blocking_mode = BlockingMode::Blocking;
+            control = CMSG_NXTHDR(&cmsg.msghdr, control);
         }
+        // The kernel cuts the control data short, and closes what is left over, when this
+        // process is at its limit on open descriptors (`EMFILE` is not reported).
+        unreadable |= cmsg.msghdr.msg_flags & libc::MSG_CTRUNC != 0;
+        unreadable |= shared_length > MAX_SHARED_LEN;
 
-        main_data_buffer
-            .set_len(bytes_read - mem::size_of_val(&fragment_size) - mem::size_of_val(&total_size));
+        // A packet without a whole header, or of another length than it states.
+        if bytes_read < header_size || bytes_read != fragment_size {
+            return Ok(IpcMessage::unreadable());
+        }
+        main_data_buffer.set_len(bytes_read - header_size);
     }
 
-    // A message that is missing descriptors is refused whole: what did arrive is closed here
-    // (by the `Drop` of each), and the caller gets a message that cannot be read. The last
-    // descriptor of a message that was sent in fragments is the channel that the rest comes
-    // through, which is lost with the others: the rest is not read, and its sender is told that
+    // A message that cannot be read is refused whole: what did arrive is closed here (by the
+    // `Drop` of each), and the caller gets a message that cannot be read. The last descriptor
+    // of a message that was sent in fragments is the channel that the rest comes through,
+    // which is closed with the others: the rest is not read, and its sender is told that
     // nobody receives it. The channel itself stays in step, one datagram for each first fragment.
-    if descriptors_lost {
-        return Ok(IpcMessage::descriptors_lost());
+    if unreadable {
+        return Ok(IpcMessage::unreadable());
     }
 
     if total_size == main_data_buffer.len() {
@@ -1169,13 +1193,23 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
     // through which all the remaining fragments will be coming in.
     let Some(mut dedicated_rx) = channels.pop() else {
         // Not what this library sends: a first fragment of several without its channel.
-        return Ok(IpcMessage::descriptors_lost());
+        return Ok(IpcMessage::unreadable());
     };
     let dedicated_rx = dedicated_rx.to_receiver();
 
-    // Extend the buffer to hold the entire message, without initialising the memory.
+    // The total length is the sender's to write: check it before anything is allocated.
     let len = main_data_buffer.len();
-    main_data_buffer.reserve_exact(total_size - len);
+    if total_size < len || total_size > MAX_MESSAGE_LEN {
+        return Ok(IpcMessage::unreadable());
+    }
+
+    // Extend the buffer to hold the entire message, without initialising the memory.
+    if main_data_buffer
+        .try_reserve_exact(total_size - len)
+        .is_err()
+    {
+        return Ok(IpcMessage::unreadable());
+    }
 
     // Receive followup fragments directly into the main buffer.
     while main_data_buffer.len() < total_size {
@@ -1207,7 +1241,9 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
         match result.cmp(&0) {
             cmp::Ordering::Greater => continue,
             cmp::Ordering::Equal => return Err(UnixError::ChannelClosed),
-            cmp::Ordering::Less => return Err(UnixError::last()),
+            // The channel is one that the sender made: what is wrong with it is wrong with
+            // this message only.
+            cmp::Ordering::Less => return Ok(IpcMessage::unreadable()),
         }
     }
 
@@ -1233,9 +1269,14 @@ fn new_msghdr(iovec: &mut [iovec], cmsg_buffer: *mut cmsghdr, cmsg_space: MsgCon
 
 fn create_shmem(name: CString, length: usize) -> c_int {
     unsafe {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let fd = sealed::create(&name);
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
         assert!(fd >= 0);
         assert_eq!(libc::ftruncate(fd, length as off_t), 0);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        sealed::seal(fd).expect("sealing shared memory");
         fd
     }
 }
@@ -1312,10 +1353,6 @@ impl UnixCmsg {
             }
         }
         result
-    }
-
-    unsafe fn cmsg_len(&self) -> size_t {
-        (*(self.msghdr.msg_control as *const cmsghdr)).cmsg_len as size_t
     }
 }
 

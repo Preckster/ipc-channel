@@ -10,6 +10,7 @@
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles` and
 // `large-send`.
 use crate::ipc::IpcMessage;
+use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use postcard;
 use serde_core;
 use thiserror::Error;
@@ -47,8 +48,9 @@ use windows::{
         },
         System::{
             Memory::{
-                CreateFileMappingA, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
-                MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE, SEC_COMMIT,
+                CreateFileMappingA, MapViewOfFile, UnmapViewOfFile, VirtualQuery,
+                FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+                MEM_COMMIT, MEM_MAPPED, PAGE_READWRITE, SEC_COMMIT,
             },
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeA, GetNamedPipeServerProcessId,
@@ -192,6 +194,13 @@ struct Message<'data> {
 }
 
 impl<'data> Message<'data> {
+    /// The length that the header at the start of `bytes` states for its message.
+    fn stated_len(bytes: &[u8]) -> Option<u64> {
+        let data_len = u32::from_ne_bytes(bytes.get(0..4)?.try_into().ok()?);
+        let oob_len = u32::from_ne_bytes(bytes.get(4..8)?.try_into().ok()?);
+        Some(mem::size_of::<MessageHeader>() as u64 + u64::from(data_len) + u64::from(oob_len))
+    }
+
     fn from_bytes(bytes: &'data [u8]) -> Option<Message<'data>> {
         if bytes.len() < mem::size_of::<MessageHeader>() {
             return None;
@@ -923,6 +932,12 @@ impl MessageReader {
             return Ok(None);
         }
 
+        // A sender of this library puts no more than one buffer of the pipe into a message
+        // of this kind. Another length cannot be skipped, so the channel is at its end.
+        if Message::stated_len(&self.read_buf).is_some_and(|len| len > PIPE_BUFFER_SIZE as u64) {
+            return Err(WinIpcError::ChannelClosed);
+        }
+
         let drain_bytes;
         let result;
         if let Some(message) = Message::from_bytes(&self.read_buf) {
@@ -971,12 +986,24 @@ impl MessageReader {
                 channels.push(OsOpaqueIpcChannel::new(handle));
             }
 
+            let mut shared_len = 0u64;
             for (handle, size) in oob.shmem_handles {
-                shmems.push(OsIpcSharedMemory::from_handle(handle, size as usize)?);
+                shared_len = shared_len.saturating_add(size);
+                if shared_len > MAX_SHARED_LEN as u64 {
+                    return Err(too_long("shared memory").into());
+                }
+                shmems.push(OsIpcSharedMemory::from_received_handle(
+                    handle,
+                    size as usize,
+                )?);
             }
 
             if let Some((handle, big_data_size)) = oob.big_data_receiver_handle {
                 let receiver = OsIpcReceiver::from_handle(handle);
+                // Before anything is allocated for it.
+                if big_data_size > MAX_MESSAGE_LEN as u64 {
+                    return Err(too_long("data").into());
+                }
                 big_data = Some(receiver.recv_raw(big_data_size as usize)?);
             }
         }
@@ -1023,7 +1050,9 @@ impl MessageReader {
     fn read_raw_sized(mut self, size: usize) -> Result<Vec<u8>, WinIpcError> {
         assert!(self.read_buf.is_empty());
 
-        self.read_buf.reserve(size);
+        if self.read_buf.try_reserve_exact(size).is_err() {
+            return Err(too_long("data").into());
+        }
         while self.read_buf.len() < size {
             // Because our handle is asynchronous, we have to do a two-part read --
             // first issue the operation, then wait for its completion.
@@ -1683,7 +1712,18 @@ impl OsIpcReceiverSet {
 
             if !closed {
                 // Drain as many messages as we can.
-                while let Some(ipc_message) = reader.get_message()? {
+                loop {
+                    // A message that cannot be taken is an error for that message, not for
+                    // the set and every other receiver in it.
+                    let ipc_message = match reader.get_message() {
+                        Ok(Some(ipc_message)) => ipc_message,
+                        Ok(None) => break,
+                        Err(WinIpcError::ChannelClosed) => {
+                            closed = true;
+                            break;
+                        },
+                        Err(_) => IpcMessage::unreadable(),
+                    };
                     win32_trace!(
                         "[# {:?}] receiver {:?} ({}) got a message",
                         self.iocp.as_raw(),
@@ -1704,19 +1744,20 @@ impl OsIpcReceiverSet {
 
                 // Now that we are done frobbing the buffer,
                 // we can safely initiate the next async read operation.
-                closed = match reader.start_read() {
-                    Ok(()) => {
-                        // We just successfully reinstated it as an active reader --
-                        // so add it back to the list.
-                        //
-                        // Note: `take()` is a workaround for the compiler not seeing
-                        // that we won't actually be using it anymore after this...
-                        self.readers.push(reader.take());
-                        false
-                    },
-                    Err(WinIpcError::ChannelClosed) => true,
-                    Err(err) => return Err(err),
-                };
+                closed = closed
+                    || match reader.start_read() {
+                        Ok(()) => {
+                            // We just successfully reinstated it as an active reader --
+                            // so add it back to the list.
+                            //
+                            // Note: `take()` is a workaround for the compiler not seeing
+                            // that we won't actually be using it anymore after this...
+                            self.readers.push(reader.take());
+                            false
+                        },
+                        Err(WinIpcError::ChannelClosed) => true,
+                        Err(err) => return Err(err),
+                    };
             }
 
             // If we got a "sender closed" notification --
@@ -1822,7 +1863,18 @@ impl OsIpcReceiverSet {
 
             if !closed {
                 // Drain as many messages as we can.
-                while let Some(ipc_message) = reader.get_message()? {
+                loop {
+                    // A message that cannot be taken is an error for that message, not for
+                    // the set and every other receiver in it.
+                    let ipc_message = match reader.get_message() {
+                        Ok(Some(ipc_message)) => ipc_message,
+                        Ok(None) => break,
+                        Err(WinIpcError::ChannelClosed) => {
+                            closed = true;
+                            break;
+                        },
+                        Err(_) => IpcMessage::unreadable(),
+                    };
                     win32_trace!(
                         "[# {:?}] receiver {:?} ({}) got a message",
                         self.iocp.as_raw(),
@@ -1843,19 +1895,20 @@ impl OsIpcReceiverSet {
 
                 // Now that we are done frobbing the buffer,
                 // we can safely initiate the next async read operation.
-                closed = match reader.start_read() {
-                    Ok(()) => {
-                        // We just successfully reinstated it as an active reader --
-                        // so add it back to the list.
-                        //
-                        // Note: `take()` is a workaround for the compiler not seeing
-                        // that we won't actually be using it anymore after this...
-                        self.readers.push(reader.take());
-                        false
-                    },
-                    Err(WinIpcError::ChannelClosed) => true,
-                    Err(e) => return Err(e.into()),
-                };
+                closed = closed
+                    || match reader.start_read() {
+                        Ok(()) => {
+                            // We just successfully reinstated it as an active reader --
+                            // so add it back to the list.
+                            //
+                            // Note: `take()` is a workaround for the compiler not seeing
+                            // that we won't actually be using it anymore after this...
+                            self.readers.push(reader.take());
+                            false
+                        },
+                        Err(WinIpcError::ChannelClosed) => true,
+                        Err(e) => return Err(e.into()),
+                    };
             }
 
             // If we got a "sender closed" notification --
@@ -1897,6 +1950,13 @@ impl OsIpcSelectionResult {
             },
         }
     }
+}
+
+fn too_long(what: &str) -> WinError {
+    WinError::new(
+        ERROR_INVALID_DATA.to_hresult(),
+        format!("more {what} than a message may bring"),
+    )
 }
 
 #[derive(Debug)]
@@ -1981,6 +2041,35 @@ impl OsIpcSharedMemory {
     //
     // This function takes ownership of the handle, and will close it
     // when finished.
+    /// The region of a message: the length is what its sender wrote, and the section may be
+    /// smaller, or only reserved. Reading beyond what is committed would end this process.
+    fn from_received_handle(
+        handle: WinHandle,
+        length: usize,
+    ) -> Result<OsIpcSharedMemory, WinError> {
+        let region = OsIpcSharedMemory::from_handle(handle, length)?;
+        let mut information = MEMORY_BASIC_INFORMATION::default();
+        let written = unsafe {
+            VirtualQuery(
+                Some(region.view_handle.Value),
+                &mut information,
+                mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        // Committed pages of a mapped view cannot be taken back, so this cannot be raced.
+        if written == 0
+            || information.State != MEM_COMMIT
+            || information.Type != MEM_MAPPED
+            || information.RegionSize < length
+        {
+            return Err(WinError::new(
+                ERROR_INVALID_DATA.to_hresult(),
+                "shared memory is not as long as stated",
+            ));
+        }
+        Ok(region)
+    }
+
     fn from_handle(handle: WinHandle, length: usize) -> Result<OsIpcSharedMemory, WinError> {
         unsafe {
             let address = MapViewOfFile(handle.as_raw(), FILE_MAP_ALL_ACCESS, 0, 0, 0);
@@ -2049,12 +2138,8 @@ pub struct OsOpaqueIpcChannel {
 
 impl Drop for OsOpaqueIpcChannel {
     fn drop(&mut self) {
-        // Make sure we don't leak!
-        //
-        // The `OsOpaqueIpcChannel` objects should always be used,
-        // i.e. converted with `to_sender()` or `to_receiver()` --
-        // so the value should already be unset before the object gets dropped.
-        debug_assert!(!self.handle.is_valid());
+        // What nobody took with `to_sender()` or `to_receiver()` is closed with its handle:
+        // the channels of a message that was not read, or not read to its end.
     }
 }
 
