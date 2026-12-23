@@ -8,7 +8,7 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
-// `large-send` and `receiver-set-drop`.
+// `large-send`, `receiver-set-drop` and `read-event`.
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use postcard;
@@ -524,6 +524,13 @@ impl DerefMut for Overlapped {
     }
 }
 
+/// The manually reset event of a read. There is none when no handle or no memory is left.
+fn read_event() -> Result<HANDLE, WinError> {
+    #[cfg(test)]
+    tests::fail_read_event_if_asked()?;
+    unsafe { CreateEventA(None, true, false, None) }
+}
+
 /// Main object keeping track of a receive handle and its associated state.
 ///
 /// Implements blocking/nonblocking reads of messages from the handle.
@@ -704,6 +711,14 @@ impl MessageReader {
         }
 
         unsafe {
+            // This can fail, so it comes before the handle and the buffer are touched: the reader
+            // then stays as it was, and can be read again (topic `read-event`).
+            let mut overlapped: OVERLAPPED = mem::zeroed();
+            // Create a manually reset event. The documentation for GetOverlappedResultEx
+            // states you must do this in the remarks section.
+            overlapped.hEvent = read_event()?;
+            let ov = NoDebug(Box::new(Overlapped::new(overlapped)));
+
             // Temporarily extend the vector to span its entire capacity,
             // so we can safely sub-slice it for the actual read.
             let buf_len = self.read_buf.len();
@@ -713,13 +728,7 @@ impl MessageReader {
             // issue the read to the buffer, at the current length offset
             self.r#async = Some(AliasedCell::new(AsyncData {
                 handle: self.handle.take(),
-                ov: NoDebug(Box::new({
-                    let mut overlapped: OVERLAPPED = mem::zeroed();
-                    // Create a manually reset event. The documentation for GetOverlappedResultEx
-                    // states you must do this in the remarks section.
-                    overlapped.hEvent = CreateEventA(None, true, false, None)?;
-                    Overlapped::new(overlapped)
-                })),
+                ov,
                 buf: std::mem::take(&mut self.read_buf),
             }));
             let result = {
