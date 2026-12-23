@@ -6,7 +6,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-//! What the router does when its own wake-up channel ends (topic `receiver-refused`).
+//! What the router does when its own wake-up channel ends or is refused (topic `receiver-refused`).
 
 use super::*;
 
@@ -22,4 +22,15 @@ fn a_router_that_cannot_be_woken_says_so() {
         panic.downcast_ref::<&str>(),
         Some(&"the router's wake-up channel cannot be read; every route has ended")
     );
+}
+
+/// On Windows a set reports a refused receiver as ended, but this one is the router's own.
+#[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
+#[test]
+fn a_router_whose_wake_up_channel_is_refused_is_not_made() {
+    // A file that was not opened for overlapped reads cannot be tied to a completion port.
+    let file = std::fs::File::open("Cargo.toml").unwrap();
+    let refused = IpcReceiver::from(std::os::windows::io::OwnedHandle::from(file));
+    let (_messages, msg_receiver) = crossbeam_channel::unbounded();
+    assert!(Router::new(msg_receiver, refused).is_err());
 }

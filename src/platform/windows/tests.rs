@@ -20,22 +20,26 @@ use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use windows::core::PCSTR;
 use windows::Win32::Foundation::{
     CloseHandle, CompareObjectHandles, DuplicateHandle, DUPLICATE_HANDLE_OPTIONS,
     ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, ERROR_NO_SYSTEM_RESOURCES,
     HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_OVERLAPPED, FILE_GENERIC_WRITE, PIPE_ACCESS_DUPLEX,
+};
 use windows::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE, SEC_RESERVE};
+use windows::Win32::System::Pipes::{CreateNamedPipeA, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE};
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess, GetProcessHandleCount};
 use windows::Win32::System::IO::CreateIoCompletionPort;
 
 use super::broker::testing::{deposit_own_control_pipe, duplicate_child_end, is_in_table, Client};
 use super::broker::{self, ChildLink, Ticket, Transfer};
 use super::{
-    channel, write_buf, AtomicMode, MessageHeader, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
-    OsIpcReceiverSet, OsIpcSelectionResult, OsIpcSender, OsTrySelectError, OutOfBandMessage,
-    WinHandle, WinIpcError,
+    channel, make_pipe_id, make_pipe_name, write_buf, AtomicMode, MessageHeader, OsIpcChannel,
+    OsIpcOneShotServer, OsIpcReceiver, OsIpcReceiverSet, OsIpcSelectionResult, OsIpcSender,
+    OsTrySelectError, OutOfBandMessage, WinHandle, WinIpcError, PIPE_BUFFER_SIZE,
 };
 use crate::ipc::{self, IpcMessage, IpcReceiver, IpcSender};
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
@@ -1224,6 +1228,41 @@ fn no_handle() -> Refused {
     (None, OsIpcReceiver::from_handle(WinHandle::invalid()))
 }
 
+/// A channel over a pipe in message mode, which this library never makes but another process can.
+/// There is room for some messages of `TOO_LONG` in it, so that a write does not wait.
+fn message_mode_channel() -> (OsIpcSender, OsIpcReceiver) {
+    let name = make_pipe_name(&make_pipe_id());
+    let pipe = unsafe {
+        CreateNamedPipeA(
+            PCSTR::from_raw(name.as_ptr() as *const u8),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
+            1,
+            0,
+            4 * TOO_LONG as u32,
+            0,
+            None,
+        )
+    }
+    .unwrap();
+    let receiver = OsIpcReceiver::from_handle(WinHandle::new(pipe));
+    (OsIpcSender::connect_named(&name).unwrap(), receiver)
+}
+
+/// The length of a message that is longer than the buffer of a read. In message mode such a read
+/// ends with `ERROR_MORE_DATA`, and still sends a completion packet.
+const TOO_LONG: usize = 2 * PIPE_BUFFER_SIZE;
+
+fn send_too_long(sender: &OsIpcSender) {
+    write_buf(&sender.handle, &vec![0; TOO_LONG], AtomicMode::Atomic).unwrap();
+}
+
+fn with_a_message_too_long() -> Refused {
+    let (sender, receiver) = message_mode_channel();
+    send_too_long(&sender);
+    (Some(sender), receiver)
+}
+
 /// In a set, the end of the refused receiver is reported once, its handle is closed, and the
 /// receivers before it and after it go on.
 fn assert_refused_ends_alone(refused: fn() -> Refused) {
@@ -1297,6 +1336,49 @@ fn a_refused_receiver_without_a_handle_ends_alone_in_a_set() {
 #[test]
 fn a_refused_receiver_without_a_handle_ends_only_its_own_route() {
     assert_refused_ends_only_its_own_route(no_handle);
+}
+
+#[test]
+fn a_refused_receiver_with_a_message_too_long_ends_alone_in_a_set() {
+    assert_refused_ends_alone(with_a_message_too_long);
+}
+
+#[test]
+fn a_refused_receiver_with_a_message_too_long_ends_only_its_own_route() {
+    assert_refused_ends_only_its_own_route(with_a_message_too_long);
+}
+
+/// The same when the message too long is met by the read that `select` begins.
+#[test]
+fn a_receiver_in_a_set_whose_next_message_is_too_long_ends_alone() {
+    for select in WAYS_TO_SELECT {
+        ends_in_time(move || {
+            let mut set = OsIpcReceiverSet::new().unwrap();
+            let (first_sender, first) = message_mode_channel();
+            let (second_sender, second) = channel().unwrap();
+            let first = set.add(first).unwrap();
+            let second = set.add(second).unwrap();
+
+            first_sender.send(b"kept", vec![], vec![]).unwrap();
+            send_too_long(&first_sender);
+            let mut reported = vec![];
+            while reported.last() != Some(&(first, None)) {
+                reported.extend(select(&mut set));
+            }
+            assert_eq!(reported, [(first, Some(b"kept".to_vec())), (first, None)]);
+
+            second_sender.send(b"next", vec![], vec![]).unwrap();
+            assert_eq!(select(&mut set), [(second, Some(b"next".to_vec()))]);
+        });
+    }
+}
+
+#[test]
+fn a_message_too_long_is_an_error_for_a_receiver_that_is_read_by_itself() {
+    ends_in_time(|| {
+        let (_sender, receiver) = with_a_message_too_long();
+        assert!(matches!(receiver.recv(), Err(WinIpcError::WinError(_))));
+    });
 }
 
 #[path = "large_send_tests.rs"]

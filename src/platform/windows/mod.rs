@@ -38,8 +38,8 @@ use windows::{
             CloseHandle, CompareObjectHandles, DuplicateHandle, GetLastError,
             DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS,
             ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
-            ERROR_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-            WAIT_TIMEOUT,
+            ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE,
+            INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
             CreateFileA, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
@@ -773,7 +773,12 @@ impl MessageReader {
                 // special handling for sync-completed operations.
                 Ok(_) => Ok(()),
                 Err(err) => {
-                    if err == ERROR_IO_PENDING.to_hresult() {
+                    // `ERROR_MORE_DATA` is a warning, not a failure: a pipe in message mode, which
+                    // is never one of ours, had a message longer than the buffer. The read has
+                    // ended, and as with success its completion packet is on its way to the IOCP,
+                    // where it must still find its reader. Whoever fetches the result gets the
+                    // error (topic `receiver-refused`).
+                    if err == ERROR_IO_PENDING.to_hresult() || err == ERROR_MORE_DATA.to_hresult() {
                         Ok(())
                     } else if err == ERROR_BROKEN_PIPE.to_hresult() {
                         win32_trace!("[$ {:?}] BROKEN_PIPE straight from ReadFile", self.handle);
@@ -1579,6 +1584,29 @@ impl OsIpcReceiverSet {
 
         let entry_id = self.incrementor.next().unwrap();
 
+        // The handle may be whatever another process put into a message, and cannot be read at
+        // all. That is the end of this receiver, and no error of the set: the next `select()`
+        // reports it (topic `receiver-refused`).
+        if let Err(err) = self.add_reader(&mut reader, entry_id) {
+            self.ends_alone(&reader, &err);
+            self.closed_readers.push(entry_id);
+        }
+
+        Ok(entry_id)
+    }
+
+    /// Like `add`, but a refusal is an error. For a receiver that this process made itself, and
+    /// without which the set is of no use (topic `receiver-refused`).
+    pub(crate) fn add_own(&mut self, receiver: OsIpcReceiver) -> Result<u64, WinIpcError> {
+        let mut reader = receiver.reader.into_inner();
+        let entry_id = self.incrementor.next().unwrap();
+        self.add_reader(&mut reader, entry_id)?;
+        Ok(entry_id)
+    }
+
+    /// Take the reader into the set. With an error it stays with the caller, and no read of it is
+    /// in flight.
+    fn add_reader(&mut self, reader: &mut MessageReader, entry_id: u64) -> Result<(), WinIpcError> {
         match reader.add_to_iocp(&self.iocp, entry_id) {
             Ok(()) => {
                 win32_trace!(
@@ -1588,9 +1616,9 @@ impl OsIpcReceiverSet {
                     entry_id
                 );
                 if reader.r#async.is_some() {
-                    self.readers.push(reader);
+                    self.readers.push(reader.take());
                 } else {
-                    self.unread.push(reader);
+                    self.unread.push(reader.take());
                 }
             },
             Err(WinIpcError::ChannelClosed) => {
@@ -1604,16 +1632,10 @@ impl OsIpcReceiverSet {
                 );
                 self.closed_readers.push(entry_id);
             },
-            // The handle may be whatever another process put into a message, and cannot be read at
-            // all. That is the end of this receiver, and no error of the set: the next `select()`
-            // reports it (topic `receiver-refused`).
-            Err(err) => {
-                self.ends_alone(&reader, &err);
-                self.closed_readers.push(entry_id);
-            },
+            Err(err) => return Err(err),
         };
 
-        Ok(entry_id)
+        Ok(())
     }
 
     /// Conclude an async read operation on any of the receivers in the set.

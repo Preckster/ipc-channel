@@ -237,7 +237,7 @@ impl Router {
         wakeup_receiver: IpcReceiver<()>,
     ) -> io::Result<Router> {
         let mut ipc_receiver_set = IpcReceiverSet::new()?;
-        let msg_wakeup_id = ipc_receiver_set.add(wakeup_receiver)?;
+        let msg_wakeup_id = ipc_receiver_set.add_own(wakeup_receiver)?;
         Ok(Router {
             msg_receiver,
             msg_wakeup_id,
