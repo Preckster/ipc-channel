@@ -1241,7 +1241,7 @@ fn assert_refused_ends_alone(refused: fn() -> Refused) {
             if let Some(its_sender) = its_sender {
                 assert!(its_sender.send(b"nobody", vec![], vec![]).is_err());
             }
-            for (sender, id) in [(before_sender, before), (after_sender, after)] {
+            for (sender, id) in [(&before_sender, before), (&after_sender, after)] {
                 sender.send(b"still here", vec![], vec![]).unwrap();
                 assert_eq!(select(&mut set), [(id, Some(b"still here".to_vec()))]);
             }
