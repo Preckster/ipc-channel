@@ -31,7 +31,8 @@ use super::broker::testing::{deposit_own_control_pipe, duplicate_child_end, is_i
 use super::broker::{self, ChildLink, Ticket, Transfer};
 use super::{
     channel, write_buf, AtomicMode, MessageHeader, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
-    OsIpcReceiverSet, OsIpcSelectionResult, OsIpcSender, OutOfBandMessage, WinHandle, WinIpcError,
+    OsIpcReceiverSet, OsIpcSelectionResult, OsIpcSender, OsTrySelectError, OutOfBandMessage,
+    WinHandle, WinIpcError,
 };
 use crate::ipc::{self, IpcMessage, IpcReceiver, IpcSender};
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
@@ -1093,6 +1094,89 @@ fn a_message_in_the_buffer_of_a_receiver_that_is_sent_is_lost() {
     let receiver = carried.recv().unwrap();
     sender.send("in the pipe".to_owned()).unwrap();
     assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap(), "in the pipe");
+}
+
+/// A way to select, until there is a result: the number of the receiver with the data of its
+/// message, or with `None` for its end.
+type Select = fn(&mut OsIpcReceiverSet) -> Vec<(u64, Option<Vec<u8>>)>;
+
+const WAYS_TO_SELECT: [Select; 3] = [
+    |set| numbered(set.select().unwrap()),
+    |set| loop {
+        match set.try_select() {
+            Ok(results) => return numbered(results),
+            Err(OsTrySelectError::Empty) => thread::yield_now(),
+            Err(error) => panic!("the set failed: {error:?}"),
+        }
+    },
+    |set| numbered(set.try_select_timeout(PATIENCE).unwrap()),
+];
+
+fn numbered(results: Vec<OsIpcSelectionResult>) -> Vec<(u64, Option<Vec<u8>>)> {
+    results
+        .into_iter()
+        .map(|result| match result {
+            OsIpcSelectionResult::DataReceived(id, message) => (id, Some(message.data)),
+            OsIpcSelectionResult::ChannelClosed(id) => (id, None),
+        })
+        .collect()
+}
+
+/// In a set of two, make the first receiver fail with `fail`. `select` must report `data` of it,
+/// if any, and its end, and the second receiver must go on as before.
+fn assert_ends_alone(
+    select: Select,
+    fail: fn(&mut OsIpcReceiverSet, &OsIpcSender),
+    data: Option<&[u8]>,
+) {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let (first_sender, first) = channel().unwrap();
+    let (second_sender, second) = channel().unwrap();
+    let first = set.add(first).unwrap();
+    let second = set.add(second).unwrap();
+
+    fail(&mut set, &first_sender);
+    let mut expected = vec![];
+    if let Some(data) = data {
+        expected.push((first, Some(data.to_vec())));
+    }
+    expected.push((first, None));
+    assert_eq!(select(&mut set), expected);
+    assert!(!NO_READ_EVENT.get(), "no read began");
+    assert!(first_sender.send(b"nobody", vec![], vec![]).is_err());
+
+    for data in [b"next", b"last"] {
+        second_sender.send(data, vec![], vec![]).unwrap();
+        assert_eq!(select(&mut set), [(second, Some(data.to_vec()))]);
+    }
+    drop(second_sender);
+    assert_eq!(select(&mut set), [(second, None)]);
+}
+
+#[test]
+fn a_receiver_in_a_set_whose_next_read_cannot_begin_ends_alone() {
+    for select in WAYS_TO_SELECT {
+        ends_in_time(move || {
+            assert_ends_alone(
+                select,
+                |_, sender| {
+                    sender.send(b"kept", vec![], vec![]).unwrap();
+                    NO_READ_EVENT.set(true);
+                },
+                Some(b"kept"),
+            );
+        });
+    }
+}
+
+#[test]
+fn a_receiver_in_a_set_whose_read_ends_with_an_error_ends_alone() {
+    for select in WAYS_TO_SELECT {
+        ends_in_time(move || {
+            // A read that is cancelled ends with `ERROR_OPERATION_ABORTED`.
+            assert_ends_alone(select, |set, _| set.readers[0].issue_async_cancel(), None);
+        });
+    }
 }
 
 #[path = "large_send_tests.rs"]

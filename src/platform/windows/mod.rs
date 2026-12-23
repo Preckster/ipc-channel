@@ -1634,7 +1634,7 @@ impl OsIpcReceiverSet {
     /// has closed the connection;
     /// or some other I/O error status.
     ///
-    /// Unless a "closed" status is returned,
+    /// Unless a "closed" or another error status is returned,
     /// the respective reader remains a member of the set,
     /// and the caller should add it back to the list of active readers
     /// after kicking off a new read operation on it.
@@ -1722,6 +1722,20 @@ impl OsIpcReceiverSet {
         }
     }
 
+    /// Whether a receiver whose read failed with `err` is at its end: it always is. It cannot be
+    /// read any more, but that is no error of the set and the other receivers in it (topic
+    /// `receiver-ends-alone`).
+    fn ends_alone(&self, reader: &MessageReader, err: &WinIpcError) -> bool {
+        win32_trace!(
+            "[# {:?}] receiver {:?} ({:?}) cannot be read: {:?}",
+            self.iocp.as_raw(),
+            reader.get_raw_handle(),
+            reader.entry_id,
+            err
+        );
+        true
+    }
+
     pub fn select(&mut self) -> Result<Vec<OsIpcSelectionResult>, WinIpcError> {
         assert!(
             self.readers.len() + self.unread.len() + self.closed_readers.len() > 0,
@@ -1752,7 +1766,7 @@ impl OsIpcReceiverSet {
             let mut closed = match result {
                 Ok(()) => false,
                 Err(WinIpcError::ChannelClosed) => true,
-                Err(err) => return Err(err),
+                Err(err) => self.ends_alone(&reader, &err),
             };
 
             if !closed {
@@ -1801,7 +1815,7 @@ impl OsIpcReceiverSet {
                             false
                         },
                         Err(WinIpcError::ChannelClosed) => true,
-                        Err(err) => return Err(err),
+                        Err(err) => self.ends_alone(&reader, &err),
                     };
             }
 
@@ -1903,7 +1917,7 @@ impl OsIpcReceiverSet {
             let mut closed = match result {
                 Ok(()) => false,
                 Err(WinIpcError::ChannelClosed) => true,
-                Err(e) => return Err(e.into()),
+                Err(err) => self.ends_alone(&reader, &err),
             };
 
             if !closed {
@@ -1952,7 +1966,7 @@ impl OsIpcReceiverSet {
                             false
                         },
                         Err(WinIpcError::ChannelClosed) => true,
-                        Err(e) => return Err(e.into()),
+                        Err(err) => self.ends_alone(&reader, &err),
                     };
             }
 
