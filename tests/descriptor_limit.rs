@@ -1,15 +1,78 @@
 //! A process at its limit on open descriptors gets a message that it cannot read, and not a
-//! panic; the channel goes on. A test program of its own, with one test: the limit is the
-//! process's.
+//! panic; the channel goes on. A test program of its own, whose tests run one at a time: the
+//! limit is the process's.
 
 #![cfg(all(target_os = "linux", not(feature = "force-inprocess")))]
 
 use ipc_channel::ipc::{self, IpcSender, IpcSharedMemory};
 use ipc_channel::router::RouterProxy;
 use ipc_channel::IpcError;
+use std::os::fd::RawFd;
+use std::sync::{mpsc, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+/// Held by each test while it runs.
+static ALONE: Mutex<()> = Mutex::new(());
+
+/// Far more than the tests need on a slow machine. A test that takes longer hangs.
+const TIME_LIMIT: Duration = Duration::from_secs(120);
+
+/// Run a test alone, and fail if it hangs.
+fn alone_and_in_time(test: impl FnOnce() + Send + 'static) {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let soft = limit().rlim_cur;
+    let (done, ended) = mpsc::channel();
+    let test = thread::spawn(move || {
+        test();
+        let _ = done.send(());
+    });
+    if let Err(mpsc::RecvTimeoutError::Timeout) = ended.recv_timeout(TIME_LIMIT) {
+        set_soft_limit(soft);
+        panic!("the test hangs: it has not ended in {TIME_LIMIT:?}");
+    }
+    if let Err(panic) = test.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
 
 fn descriptors() -> usize {
     std::fs::read_dir("/proc/self/fd").unwrap().count()
+}
+
+/// The descriptors of this process that are sockets, as the ends of channels are.
+fn sockets() -> Vec<RawFd> {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            // One that another thread has closed since has no target any more.
+            std::fs::read_link(entry.path())
+                .is_ok_and(|target| target.to_string_lossy().starts_with("socket:"))
+        })
+        .map(|entry| entry.file_name().to_str().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// Wait until a large message is on its way in the channel whose ends are `channel`: its first
+/// fragment has arrived, with the receiving end of the channel for the other fragments, and the
+/// sender has closed its own copy of that end. From then on `send` opens and closes nothing until
+/// the message is received. `before` is how many sockets were open before `send`.
+fn wait_until_on_its_way(channel: &[RawFd], before: usize) {
+    let mut ends: Vec<_> = channel
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let ready = unsafe { libc::poll(ends.as_mut_ptr(), ends.len() as libc::nfds_t, -1) };
+    assert_eq!(ready, 1, "only the receiving end has something to read");
+    // What is left is the sending end of the channel for the other fragments.
+    while sockets().len() != before + 1 {
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn limit() -> libc::rlimit {
@@ -72,7 +135,15 @@ type Message = (Vec<u8>, Vec<IpcSender<u32>>, IpcSharedMemory);
 
 #[test]
 fn a_message_whose_descriptors_cannot_be_taken_is_refused_whole() {
+    alone_and_in_time(refused_whole);
+}
+
+fn refused_whole() {
+    let others = sockets();
     let (sender, receiver) = ipc::channel::<Message>().unwrap();
+    let mut channel = sockets();
+    channel.retain(|fd| !others.contains(fd));
+    assert_eq!(channel.len(), 2);
     let (answers, _answered) = ipc::channel::<u32>().unwrap();
     let message = |bytes: usize| {
         (
@@ -90,9 +161,17 @@ fn a_message_whose_descriptors_cannot_be_taken_is_refused_whole() {
         for room in [0, 2, if bytes < 1024 { 3 } else { 4 }] {
             let big = message(bytes);
             let to = sender.clone();
-            // A large send waits for the receiver to read, so it has a thread of its own.
-            let send = std::thread::spawn(move || to.send(big).is_ok());
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            let open = sockets().len();
+            // A large send waits for the receiver to read, so it has a thread of its own. It needs
+            // descriptors too, so the limit must not come before it has them. A small one ends.
+            let send = thread::spawn(move || to.send(big).is_ok());
+            if bytes < 1024 {
+                while !send.is_finished() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                wait_until_on_its_way(&channel, open);
+            }
             let before = descriptors();
             let received = with_room_for(room, || receiver.recv());
             assert!(
@@ -125,6 +204,10 @@ fn a_message_whose_descriptors_cannot_be_taken_is_refused_whole() {
 
 #[test]
 fn a_descriptor_that_is_named_and_not_sent_is_an_error() {
+    alone_and_in_time(named_and_not_sent);
+}
+
+fn named_and_not_sent() {
     // The index in the message is the sender's to write. `u32` 5 reads as the index 5 of a
     // channel that the message does not carry.
     let (sender, receiver) = ipc::channel::<u32>().unwrap();
