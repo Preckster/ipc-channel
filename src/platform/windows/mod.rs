@@ -725,6 +725,15 @@ impl MessageReader {
             // Create a manually reset event. The documentation for GetOverlappedResultEx
             // states you must do this in the remarks section.
             overlapped.hEvent = read_event()?;
+            if self.entry_id.is_none() {
+                // Another process may have tied this end to a completion port of its own before
+                // it sent it here, and the tie holds for every handle of the end. With the low
+                // bit of the event's handle set, Windows queues nothing for this read to such a
+                // port, which would tell that process the address of the `OVERLAPPED`; the event
+                // is set as ever. A reader in a set is tied to the set's port, and needs the
+                // packet (topic `read-no-packet`).
+                overlapped.hEvent = HANDLE((overlapped.hEvent.0 as usize | 1) as *mut _);
+            }
             let ov = NoDebug(Box::new(Overlapped::new(overlapped)));
 
             // Temporarily extend the vector to span its entire capacity,
