@@ -101,9 +101,7 @@ fn held_descriptors(set: &OsIpcReceiverSet) -> usize {
     set.pollfds
         .values()
         .filter_map(|entry| entry.unfinished.as_ref())
-        .map(|unfinished| {
-            unfinished.partial.channels.len() + unfinished.partial.regions.len() + 1
-        })
+        .map(|unfinished| unfinished.partial.channels.len() + unfinished.partial.regions.len() + 1)
         .sum()
 }
 
@@ -421,9 +419,46 @@ fn what_is_kept_for_a_message_grows_with_what_arrives() {
         assert!(write(&kept[0].1, &vec![0; fragment]));
         assert!(set.try_select().is_err());
     }
-    let (len, held) = capacity(&set);
-    assert!(len > 50 * fragment);
-    assert!(held <= 2 * len + fragment, "{held} for {len}");
+    assert!(capacity(&set).0 > 50 * fragment);
+    // Each on its own: none has room for more than twice what arrived, and one fragment.
+    for message in set.pollfds.values().filter_map(|e| e.unfinished.as_ref()) {
+        let (len, held) = (
+            message.partial.buffer.len(),
+            message.partial.buffer.capacity(),
+        );
+        assert!(held <= 2 * len + fragment + 2, "{held} for {len}");
+    }
+}
+
+/// The rest of a message was not all taken when its channel was read, and another channel
+/// has a message that was sent after it: the rest is read before that one is given out.
+#[test]
+fn what_is_left_is_read_before_what_was_sent_later() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.most_at_first = 1;
+    let (a, a_id) = member(&mut set, 0);
+    let (b, b_id) = member(&mut set, 0);
+    let rest = begin(&a, 3, b"a", &[]);
+    assert!(write(&rest, b"b"));
+    assert!(write(&rest, b"c"));
+    b.send(b"B", vec![], vec![]).unwrap();
+    assert_eq!(take(&mut set, 2), [whole(a_id, b"abc"), whole(b_id, b"B")]);
+}
+
+/// More pieces than one pass reads: the set comes back to them although nothing new arrives.
+#[test]
+fn a_pass_that_stops_early_goes_on_without_an_event() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.most_reads = 1;
+    let (a, a_id) = member(&mut set, 0);
+    let rest = begin(&a, 4, b"a", &[]);
+    assert!(all_within(&mut set, Duration::from_millis(50)).is_empty());
+    for byte in [b"b", b"c", b"d"] {
+        assert!(write(&rest, byte));
+    }
+    let start = Instant::now();
+    assert_eq!(take(&mut set, 1), [whole(a_id, b"abcd")]);
+    assert!(start.elapsed() < SOON);
 }
 
 #[test]

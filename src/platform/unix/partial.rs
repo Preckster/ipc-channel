@@ -11,9 +11,7 @@
 //! sender leaves it standing. Topic `unfinished-message`.
 
 use super::*;
-use crate::platform::unfinished::{
-    over_the_bounds, Stall, MOST_IN_A_SET, MOST_READS_IN_A_PASS,
-};
+use crate::platform::unfinished::{over_the_bounds, Stall, MOST_IN_A_SET};
 use std::collections::VecDeque;
 
 /// The most bytes that a set reads of a message whose first fragment it has just taken, before
@@ -218,8 +216,8 @@ impl OsIpcReceiverSet {
             reads += 1;
             match step {
                 Step::More
-                    if reads < MOST_READS_IN_A_PASS &&
-                        unfinished.partial.buffer.len() - start < most => {},
+                    if reads < self.most_reads
+                        && unfinished.partial.buffer.len() - start < most => {},
                 _ => break step,
             }
         };

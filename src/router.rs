@@ -109,11 +109,8 @@ impl RouterProxy {
     /// to the router.
     ///
     /// The `callback` is dropped when `receiver`'s channel disconnects.
-    pub fn add_typed_route<T>(
-        &self,
-        receiver: IpcReceiver<T>,
-        callback: TypedRouterMultiHandler<T>,
-    ) where
+    pub fn add_typed_route<T>(&self, receiver: IpcReceiver<T>, callback: TypedRouterMultiHandler<T>)
+    where
         T: Serialize + for<'de> Deserialize<'de> + 'static,
     {
         self.add_typed_route_in_group(receiver, Group::default(), callback);

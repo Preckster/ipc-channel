@@ -175,10 +175,10 @@ mod bounds {
         };
         for (_, message) in messages {
             let group = message.group;
-            if of(group).count() > MOST_OF_A_GROUP ||
-                of(group).map(|(_, m)| m.descriptors).sum::<usize>() >
-                    MOST_DESCRIPTORS_OF_A_GROUP ||
-                of(group).map(|(_, m)| m.bytes).sum::<usize>() > MOST_BYTES_OF_A_GROUP
+            if of(group).count() > MOST_OF_A_GROUP
+                || of(group).map(|(_, m)| m.descriptors).sum::<usize>()
+                    > MOST_DESCRIPTORS_OF_A_GROUP
+                || of(group).map(|(_, m)| m.bytes).sum::<usize>() > MOST_BYTES_OF_A_GROUP
             {
                 return longest_still(group);
             }
@@ -224,6 +224,7 @@ mod bounds {
             assert!(message.expired(late + LAST_CALL, limit));
             message.has(11);
             assert!(!message.expired(message.progress, limit));
+            assert_eq!(message.wait(message.progress, limit), limit);
             assert!(!message.expired(late + Duration::from_secs(600), None));
         }
 

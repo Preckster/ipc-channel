@@ -12,7 +12,7 @@
 
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
-use crate::platform::unfinished::{stall_limit, Group};
+use crate::platform::unfinished::{stall_limit, Group, MOST_READS_IN_A_PASS};
 use libc::{
     self, cmsghdr, linger, CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_NXTHDR, CMSG_SPACE, MAP_FAILED,
     MAP_SHARED, MSG_EOR, PROT_READ, PROT_WRITE, SOCK_SEQPACKET, SOL_SOCKET,
@@ -537,6 +537,8 @@ pub struct OsIpcReceiverSet {
     stall_limit: Option<Duration>,
     /// `MOST_AT_FIRST`, but for a test.
     most_at_first: usize,
+    /// `MOST_READS_IN_A_PASS`, but for a test.
+    most_reads: usize,
 }
 
 impl Drop for OsIpcReceiverSet {
@@ -560,6 +562,7 @@ impl OsIpcReceiverSet {
             more: false,
             stall_limit: stall_limit(),
             most_at_first: partial::MOST_AT_FIRST,
+            most_reads: MOST_READS_IN_A_PASS,
         })
     }
 
