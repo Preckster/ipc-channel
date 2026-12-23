@@ -28,7 +28,7 @@ use super::broker::testing::{duplicate_child_end, Client};
 use super::broker::{self, ChildLink, Ticket, Transfer};
 use super::{
     channel, write_buf, AtomicMode, MessageHeader, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
-    OsIpcSender, OutOfBandMessage, WinHandle,
+    OsIpcReceiverSet, OsIpcSender, OutOfBandMessage, WinHandle,
 };
 use crate::ipc::{self, IpcMessage, IpcReceiver, IpcSender};
 use crate::platform::OsIpcSharedMemory;
@@ -521,6 +521,40 @@ fn cross_process_receiving_end_as_an_inherited_handle() {
     assert_eq!(hear(&from_child, &mut child), "heard the second");
     drop(to_child);
     assert!(child.wait().expect("the child ends").success());
+}
+
+/// A set of two receivers, and their sending ends.
+fn set_of_two() -> (OsIpcReceiverSet, OsIpcSender, OsIpcSender) {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let (first_sender, first) = channel().unwrap();
+    let (second_sender, second) = channel().unwrap();
+    set.add(first).unwrap();
+    set.add(second).unwrap();
+    (set, first_sender, second_sender)
+}
+
+#[test]
+fn a_set_can_be_dropped_while_a_message_waits_in_it() {
+    // The message ends the read of the one receiver, and the packet that says so waits in the
+    // set. The read of the other is still going on when the set is dropped.
+    let (set, first, _second) = set_of_two();
+    first.send(b"never selected", vec![], vec![]).unwrap();
+    drop(set);
+    assert!(first.send(b"nobody", vec![], vec![]).is_err());
+
+    // The same with the receivers the other way round.
+    let (set, _first, second) = set_of_two();
+    second.send(b"never selected", vec![], vec![]).unwrap();
+    drop(set);
+    assert!(second.send(b"nobody", vec![], vec![]).is_err());
+}
+
+#[test]
+fn a_set_can_be_dropped_while_the_end_of_a_channel_waits_in_it() {
+    let (set, first, second) = set_of_two();
+    drop(first);
+    drop(set);
+    assert!(second.send(b"nobody", vec![], vec![]).is_err());
 }
 
 #[path = "large_send_tests.rs"]

@@ -7,8 +7,8 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 //
-// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles` and
-// `large-send`.
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
+// `large-send` and `receiver-set-drop`.
 use crate::ipc::IpcMessage;
 use postcard;
 use serde_core;
@@ -651,6 +651,13 @@ impl MessageReader {
                 // In that case, we can safely free the async data right now;
                 // and the caller should not attempt to wait for completion.
                 assert!(error.code() == ERROR_NOT_FOUND.to_hresult());
+
+                // A reader in a set is not done yet: the read has ended, but its completion
+                // packet still waits in the set's IOCP. The reader must be there when the packet
+                // is fetched, or the packet belongs to no reader (topic `receiver-set-drop`).
+                if self.entry_id.is_some() {
+                    return;
+                }
 
                 let async_data = self.r#async.take().unwrap().into_inner();
                 self.handle = async_data.handle;
