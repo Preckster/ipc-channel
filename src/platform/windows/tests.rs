@@ -232,7 +232,10 @@ fn a_child_has_only_so_many_handles_in_transit() {
         held.len()
     );
     assert_eq!(held.len(), MOST);
-    assert!(peak <= before + MOST + OTHERS, "{before} before, {peak} after");
+    assert!(
+        peak <= before + MOST + OTHERS,
+        "{before} before, {peak} after"
+    );
 
     // The bound is the child's own: another child is served.
     let tickets = other_child.deposit(&[number_of(&event)]).unwrap();
