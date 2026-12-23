@@ -82,7 +82,7 @@ use std::os::windows::io::{
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use uuid::Uuid;
@@ -103,7 +103,8 @@ use windows::Win32::System::Pipes::{
     PIPE_TYPE_BYTE,
 };
 use windows::Win32::System::Threading::{
-    CreateEventA, WaitForSingleObject, INFINITE, PROCESS_DUP_HANDLE, PROCESS_SYNCHRONIZE,
+    CreateEventA, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE,
+    PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
@@ -814,25 +815,20 @@ impl ChildLink {
     /// control pipe, the handles that it deposited and nobody has redeemed are closed, and those
     /// that were sent to it and that it has not redeemed.
     pub fn serve(self, process: BorrowedHandle<'_>) -> io::Result<()> {
+        let process = process_handle(process, PROCESS_DUP_HANDLE | PROCESS_SYNCHRONIZE)?;
+        self.serve_on_threads(process).map(drop)
+    }
+
+    /// Start the thread that serves the child and the one that waits for the end of `process`,
+    /// and return them in this order.
+    fn serve_on_threads(self, process: WinHandle) -> io::Result<[JoinHandle<()>; 2]> {
         let ChildLink {
             server,
             child_end,
             account,
         } = self;
         let server = Arc::new(FramePipe::new(server)?);
-        let mut for_duplicating = INVALID_HANDLE_VALUE;
-        unsafe {
-            DuplicateHandle(
-                CURRENT_PROCESS_HANDLE.as_raw(),
-                HANDLE(process.as_raw_handle()),
-                CURRENT_PROCESS_HANDLE.as_raw(),
-                &mut for_duplicating,
-                (PROCESS_DUP_HANDLE | PROCESS_SYNCHRONIZE).0,
-                false,
-                DUPLICATE_HANDLE_OPTIONS(0),
-            )
-        }?;
-        let process = Arc::new(WinHandle::new(for_duplicating));
+        let process = Arc::new(process);
         // With this copy closed, the pipe breaks when the child ends, and the thread with it.
         drop(child_end);
 
@@ -841,7 +837,7 @@ impl ChildLink {
         // is disconnected: the thread below ends, and whoever has the child's end is cut off.
         // (Weak, so that a pipe that broke earlier is closed at once.)
         let (ending, its_pipe) = (Arc::clone(&process), Arc::downgrade(&server));
-        thread::Builder::new()
+        let waiting = thread::Builder::new()
             .name("IpcChildWaiter".to_owned())
             .stack_size(64 * 1024)
             .spawn(move || {
@@ -851,15 +847,35 @@ impl ChildLink {
                     }
                 }
             })?;
-        thread::Builder::new()
+        let serving = thread::Builder::new()
             .name("IpcHandleBroker".to_owned())
             .spawn(move || {
                 serve_child(&server, &process, &account);
                 drop((server, process));
                 close_after_the_grace_period(&account);
             })?;
-        Ok(())
+        Ok([serving, waiting])
     }
+}
+
+/// A handle of this process's own to `process`, with `rights` and no other.
+fn process_handle(
+    process: BorrowedHandle<'_>,
+    rights: PROCESS_ACCESS_RIGHTS,
+) -> Result<WinHandle, WinError> {
+    let mut handle = INVALID_HANDLE_VALUE;
+    unsafe {
+        DuplicateHandle(
+            CURRENT_PROCESS_HANDLE.as_raw(),
+            HANDLE(process.as_raw_handle()),
+            CURRENT_PROCESS_HANDLE.as_raw(),
+            &mut handle,
+            rights.0,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+    }?;
+    Ok(WinHandle::new(handle))
 }
 
 /// Wait until `process` has ended. `false` if the wait itself failed, which says nothing about
@@ -1305,6 +1321,14 @@ pub(super) mod testing {
             self.0.pipe.write_frame(bytes)?;
             self.0.pipe.read_frame()
         }
+
+        /// Ask to deposit `count` times no handle, and leave the answer in the pipe.
+        pub(crate) fn deposit_and_not_read(&mut self, count: usize) {
+            let mut request = vec![OP_DEPOSIT];
+            request.extend_from_slice(&(count as u32).to_le_bytes());
+            request.extend_from_slice(&NO_HANDLE.to_le_bytes().repeat(count));
+            self.0.pipe.write_frame(&request).unwrap();
+        }
     }
 
     /// How many handles, and how many bytes of shared memory behind them, wait for the child
@@ -1315,8 +1339,15 @@ pub(super) mod testing {
         Some((waiting.handles, waiting.shared_bytes))
     }
 
-    pub(crate) fn wait_for_the_end(process: &WinHandle) -> bool {
-        super::wait_for_the_end(process)
+    /// Serve `link` as [`ChildLink::serve`] does, with a handle to the child's process that has
+    /// `rights`. Returns the serving thread and the waiting one.
+    pub(crate) fn serve_on_threads(
+        link: ChildLink,
+        process: BorrowedHandle<'_>,
+        rights: PROCESS_ACCESS_RIGHTS,
+    ) -> [JoinHandle<()>; 2] {
+        link.serve_on_threads(process_handle(process, rights).unwrap())
+            .unwrap()
     }
 
     /// Whether the handle of `ticket` is in the table of this process. It stays there.

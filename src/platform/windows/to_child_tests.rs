@@ -12,24 +12,25 @@
 //! A test that compares `handles_in_transit` with a number runs in a process of its own
 //! (`run_alone_in`), whose table holds nothing but the test's handles.
 
-use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
-use std::thread;
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::process::{Command, Stdio};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::Error as WinError;
-use windows::Win32::Foundation::{
-    DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, ERROR_NOT_ENOUGH_QUOTA, HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows::Win32::Foundation::{ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, HANDLE};
 use windows::Win32::Storage::FileSystem::ReadFile;
-use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_DUP_HANDLE};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, PROCESS_DUP_HANDLE, PROCESS_SYNCHRONIZE,
+};
 
 use super::super::broker::testing::{
-    deposit_own_control_pipe, duplicate_child_end, wait_for_the_end, waiting_behind, Client,
+    deposit_own_control_pipe, duplicate_child_end, serve_on_threads, waiting_behind, Client,
 };
 use super::super::broker::{self, ChildLink, Ticket, Transfer};
 use super::super::{
     channel, BlockingMode, Message, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver, OsIpcSender,
-    WinHandle, WinIpcError,
+    WinIpcError,
 };
 use super::large_send::{is_alone, run_alone_in, EndsWithTheTest};
 use super::{
@@ -116,11 +117,13 @@ fn what_a_child_does_not_redeem_is_closed_when_it_has_ended() {
     child.0.kill().expect("the child can be killed");
     child.0.wait().expect("the child ends");
     let ended = Instant::now();
-    while broker::handles_in_transit() != before {
+    // They leave the table together, and are then closed one after the other.
+    while broker::handles_in_transit() != before || waiting_behind(&to_child) != Some((0, 0)) {
         assert!(
             ended.elapsed() < broker::GRACE_AFTER_A_CHILD + Duration::from_secs(2),
-            "{} handles are still there",
-            broker::handles_in_transit() - before
+            "{} handles are still there, and {:?} are counted",
+            broker::handles_in_transit() - before,
+            waiting_behind(&to_child)
         );
         thread::sleep(Duration::from_millis(20));
     }
@@ -128,7 +131,6 @@ fn what_a_child_does_not_redeem_is_closed_when_it_has_ended() {
         "{MESSAGES} handles that a child did not redeem were closed {} ms after its end",
         ended.elapsed().as_millis()
     );
-    assert_eq!(waiting_behind(&to_child), Some((0, 0)));
 
     // Whoever still sends to it gets an error and leaves nothing behind.
     assert!(to_child.send(b"pixels", vec![], vec![region()]).is_err());
@@ -429,20 +431,62 @@ fn cross_process_whoever_keeps_the_control_pipe_of_a_child_that_ended_is_cut_off
     );
 }
 
-#[test]
-fn a_wait_that_fails_does_not_say_that_the_child_has_ended() {
-    let mut handle = INVALID_HANDLE_VALUE;
-    unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            GetCurrentProcess(),
-            GetCurrentProcess(),
-            &mut handle,
-            PROCESS_DUP_HANDLE.0,
-            false,
-            DUPLICATE_HANDLE_OPTIONS(0),
-        )
+fn wait_until_finished(thread: &JoinHandle<()>, what: &str) {
+    let started = Instant::now();
+    while !thread.is_finished() {
+        assert!(started.elapsed() < PATIENCE, "{what} is still there");
+        thread::sleep(Duration::from_millis(50));
     }
-    .expect("a handle to this process without the right to wait for it");
-    assert!(!wait_for_the_end(&WinHandle::new(handle)));
+}
+
+/// The same while the serving thread is not waiting for a request but for room for its answer.
+#[test]
+fn the_service_ends_with_the_process_while_it_waits_to_answer() {
+    let _alone = counting_handles();
+    // Another program, which waits for input until it is killed.
+    let mut process = EndsWithTheTest(
+        Command::new("cmd.exe")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("a process"),
+    );
+    let link = ChildLink::new().expect("a control pipe");
+    let mut kept = Client::new(duplicate_child_end(&link));
+    let rights = PROCESS_DUP_HANDLE | PROCESS_SYNCHRONIZE;
+    let [serving, waiting] = serve_on_threads(link, process.0.as_handle(), rights);
+
+    // The child is served for as long as it lives.
+    let error = kept.redeem(&[[0xA5; 16]]).unwrap_err();
+    assert_eq!(error.code(), ERROR_NOT_FOUND.to_hresult());
+    // The answer is twice as long as the buffer of the pipe, and nobody reads it.
+    kept.deposit_and_not_read(8192);
+    thread::sleep(Duration::from_millis(200));
+    assert!(!serving.is_finished() && !waiting.is_finished());
+
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+    wait_until_finished(&waiting, "the waiting thread");
+    wait_until_finished(&serving, "the serving thread");
+    assert!(kept.deposit(&[u64::MAX]).is_err());
+}
+
+#[test]
+fn a_wait_that_fails_is_not_the_end_of_the_child() {
+    let link = ChildLink::new().expect("a control pipe");
+    let mut child = Client::new(duplicate_child_end(&link));
+    let this_process = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().0) };
+    // Without the right to wait for the process.
+    let [serving, waiting] = serve_on_threads(link, this_process, PROCESS_DUP_HANDLE);
+    wait_until_finished(&waiting, "the waiting thread");
+
+    // The child is still served.
+    let event = new_event();
+    let tickets = child.deposit(&[number_of(&event)]).unwrap();
+    assert_eq!(broker::redeem(&tickets).unwrap().len(), 1);
+
+    // The end of its pipe still ends the service.
+    drop(child);
+    wait_until_finished(&serving, "the serving thread");
 }
