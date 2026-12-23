@@ -15,9 +15,9 @@ use std::mem;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::process::Child;
 use std::slice;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, CompareObjectHandles, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA,
@@ -25,7 +25,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess, GetProcessHandleCount};
 
-use super::broker::testing::{duplicate_child_end, Client};
+use super::broker::testing::{deposit_own_control_pipe, duplicate_child_end, is_in_table, Client};
 use super::broker::{self, ChildLink, Ticket, Transfer};
 use super::{
     channel, write_buf, AtomicMode, MessageHeader, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
@@ -112,10 +112,30 @@ fn a_ticket_that_was_never_given_out_fails_the_redemption() {
     let error = broker::redeem(&[tickets[0], unknown, tickets[1]]).unwrap_err();
     assert_eq!(error.code(), ERROR_NOT_FOUND.to_hresult());
 
-    // The handle before the unknown ticket was taken out and closed; the one after it is
-    // still there.
-    assert!(broker::redeem(&tickets[..1]).is_err());
-    assert_eq!(broker::redeem(&tickets[1..]).unwrap().len(), 1);
+    // The handles of the others were taken out and closed, before the unknown ticket and after
+    // it: nothing of the message stays in the table.
+    for ticket in &tickets {
+        assert!(!is_in_table(ticket));
+    }
+}
+
+#[test]
+fn a_redemption_that_fails_gives_every_place_back() {
+    const MOST: usize = broker::MOST_IN_TRANSIT_FOR_A_CHILD;
+    let _alone = counting_handles();
+    let mut child = link_to_this_process();
+    let event = new_event();
+
+    let tickets = child.deposit(&[number_of(&event); 2]).unwrap();
+    let unknown: Ticket = [0xA5; 16];
+    let error = broker::redeem(&[tickets[0], unknown, tickets[1]]).unwrap_err();
+    assert_eq!(error.code(), ERROR_NOT_FOUND.to_hresult());
+
+    // The child may have as many in transit as before the message.
+    let all = child
+        .deposit(&vec![number_of(&event); MOST])
+        .expect("no place is still taken");
+    drop(broker::redeem(&all).unwrap());
 }
 
 #[test]
@@ -201,12 +221,113 @@ fn open_handles() -> usize {
     count as usize
 }
 
+/// The other tests of this program run at the same time and open handles of their own: far
+/// fewer than this.
+const OTHERS: usize = 1000;
+
+/// Held by each test that opens thousands of handles, so that no two of them count each
+/// other's.
+fn counting_handles() -> MutexGuard<'static, ()> {
+    static COUNTING: Mutex<()> = Mutex::new(());
+    COUNTING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Wait until the handle of `ticket` has left the table, for at most [`PATIENCE`].
+fn wait_until_swept(ticket: &Ticket) {
+    let started = Instant::now();
+    while is_in_table(ticket) {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the handle is still in the table"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn what_a_child_left_in_transit_is_closed_after_a_grace_period() {
+    const MOST: usize = broker::MOST_IN_TRANSIT_FOR_A_CHILD;
+    let _alone = counting_handles();
+    let mut child = link_to_this_process();
+    let mut other_child = link_to_this_process();
+    let event = new_event();
+    let before = open_handles();
+
+    let of_the_other = other_child.deposit(&[number_of(&event)]).unwrap();
+    let held = child.deposit(&vec![number_of(&event); MOST]).unwrap();
+    let peak = open_handles();
+    // The child ends: its control pipe breaks.
+    drop(child);
+
+    // A message that it had sent before can still be received for a while.
+    thread::sleep(broker::GRACE_AFTER_A_CHILD / 3);
+    assert_eq!(broker::redeem(&held[..1]).unwrap().len(), 1);
+
+    // Then what is left is closed. (All of it leaves the table at once, and is closed next.)
+    wait_until_swept(&held[1]);
+    assert!(held.iter().all(|ticket| !is_in_table(ticket)));
+    let started = Instant::now();
+    while open_handles() > before + OTHERS {
+        assert!(started.elapsed() < PATIENCE, "the handles are still open");
+        thread::sleep(Duration::from_millis(50));
+    }
+    println!(
+        "a child that ends with {MOST} handles in transit: the first process had {before} \
+         handles open before, {peak} with them and {} after the grace period",
+        open_handles()
+    );
+    assert!(
+        peak + OTHERS >= before + MOST,
+        "{before} before, {peak} at the peak"
+    );
+    let error = broker::redeem(&held[1..2]).unwrap_err();
+    assert_eq!(error.code(), ERROR_NOT_FOUND.to_hresult());
+
+    // What a child that has not ended deposited is still there.
+    assert_eq!(broker::redeem(&of_the_other).unwrap().len(), 1);
+}
+
+#[test]
+fn cross_process_a_child_cannot_keep_its_handles_in_transit_by_depositing_its_control_pipe() {
+    if let Some(name) = get_channel_name_arg("server") {
+        // The spawned process. With its own end of the control pipe in the first process's
+        // table, that pipe does not break when this process ends.
+        let to_parent = OsIpcSender::connect(name).unwrap();
+        let tickets = deposit_own_control_pipe(3);
+        to_parent
+            .send(tickets.as_flattened(), vec![], vec![])
+            .unwrap();
+        unsafe {
+            libc::exit(0);
+        }
+    }
+
+    let (server, name) = OsIpcOneShotServer::new().unwrap();
+    let mut child = spawn_server(
+        "cross_process_a_child_cannot_keep_its_handles_in_transit_by_depositing_its_control_pipe",
+        &[("server", &*name)],
+    );
+    let (_from_child, message) = accept(server, &mut child);
+    assert!(child.wait().expect("the child ends").success());
+
+    let tickets: Vec<Ticket> = message
+        .data
+        .chunks_exact(mem::size_of::<Ticket>())
+        .map(|chunk| chunk.try_into().unwrap())
+        .collect();
+    assert_eq!(tickets.len(), 3);
+    assert!(tickets.iter().all(is_in_table));
+    for ticket in &tickets {
+        wait_until_swept(ticket);
+    }
+}
+
 #[test]
 fn a_child_has_only_so_many_handles_in_transit() {
-    // The other tests of this program run at the same time and open handles of their own: far
-    // fewer than this.
-    const OTHERS: usize = 1000;
     const MOST: usize = broker::MOST_IN_TRANSIT_FOR_A_CHILD;
+    let _alone = counting_handles();
     let mut child = link_to_this_process();
     let mut other_child = link_to_this_process();
     let event = new_event();

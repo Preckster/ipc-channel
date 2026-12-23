@@ -52,11 +52,13 @@
 //!
 //! What it does not do:
 //!
-//! * A handle whose message is never received stays in the table until the first process ends,
-//!   and a sending end among them keeps its channel open. (In 0.23.1 such handles stayed in the
-//!   process that had made the pipe.) A message that could not be sent is not one of these: its
-//!   sender takes its handles back, and so does the sender of a large message that finds its
-//!   receiver gone while it waits (see `large_send`).
+//! * A handle whose message is never received stays in the table: one that a child deposited
+//!   until [`GRACE_AFTER_A_CHILD`] after that child has ended, and one that the first process
+//!   deposited itself until the first process ends. A sending end among them keeps its channel
+//!   open for as long. (In 0.23.1 such handles stayed in the process that had made the pipe.) A
+//!   message that could not be sent is not one of these: its sender takes its handles back, and
+//!   so does the sender of a large message that finds its receiver gone while it waits (see
+//!   `large_send`).
 //! * The first process does not look at what kind of object a child deposits. It does count
 //!   them: it holds at most [`MOST_IN_TRANSIT_FOR_A_CHILD`] at once that one child has deposited
 //!   and nobody has redeemed, and a deposit that would pass that is refused whole.
@@ -77,6 +79,7 @@ use std::os::windows::io::{
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use uuid::Uuid;
 use windows::core::{Error as WinError, PCSTR};
@@ -93,7 +96,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Pipes::{
     CreateNamedPipeA, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
 };
-use windows::Win32::System::Threading::PROCESS_DUP_HANDLE;
+use windows::Win32::System::Threading::{
+    WaitForSingleObject, INFINITE, PROCESS_DUP_HANDLE, PROCESS_SYNCHRONIZE,
+};
 
 use super::{
     dup_handle, large_send, make_pipe_id, make_pipe_name, move_handle_to_process, OsIpcReceiver,
@@ -137,8 +142,18 @@ impl Transfer<'_> {
 /// has not been read is the kernel's: a child could fill the pipes with messages, or deposit and
 /// send nothing. The bound is as large as one message may need ([`MAX_HANDLES`]). A handle whose
 /// message is lost, because its receiver ended without reading it, counts for as long as it
-/// stays in the table.
+/// stays in the table: until [`GRACE_AFTER_A_CHILD`] after the child that deposited it has ended.
+///
+/// So a receiver that reads messages and does not redeem their tickets uses up the places of the
+/// sender. A child must therefore not receive handles directly from a child that serves others
+/// too, or it could stop that child from sending handles to anyone.
 pub const MOST_IN_TRANSIT_FOR_A_CHILD: usize = MAX_HANDLES;
+
+/// How long the handles that a child deposited can still be redeemed after the child has ended:
+/// for the messages that it sent just before. Then the first process closes those that are left.
+/// Otherwise each child that ends could leave [`MOST_IN_TRANSIT_FOR_A_CHILD`] handles behind, and
+/// the next one would begin at none.
+pub const GRACE_AFTER_A_CHILD: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 
 /// The place of one handle among those that a child may have in the table, given back when this
 /// is dropped.
@@ -166,8 +181,8 @@ fn take_places(taken: &Arc<AtomicUsize>, count: usize) -> Result<Vec<Place>, Win
 /// A handle in the table, and its place if a child deposited it.
 struct Deposited {
     handle: WinHandle,
-    /// Held only to be dropped with the entry.
-    _place: Option<Place>,
+    /// Given back when the entry is dropped. It also says which child deposited the handle.
+    place: Option<Place>,
 }
 
 /// The handles that the first process holds for messages that are on their way.
@@ -281,7 +296,7 @@ pub(super) fn deposit(transfers: Vec<Transfer<'_>>) -> Result<Vec<Ticket>, WinEr
     }
     let deposited = handles.into_iter().map(|handle| Deposited {
         handle,
-        _place: None,
+        place: None,
     });
     Ok(deposit_in_table(deposited))
 }
@@ -300,25 +315,55 @@ fn deposit_in_table(deposited: impl Iterator<Item = Deposited>) -> Vec<Ticket> {
 }
 
 /// Take the handles of `tickets` out of the table. A ticket that is not there (it was never
-/// given out, or it has been redeemed) fails the whole call, and the handles of the others are
-/// closed.
+/// given out, or it has been redeemed) fails the whole call, and the handles of all the others,
+/// before it and after it, are closed.
 fn take_from_table(tickets: &[Ticket]) -> Result<Vec<WinHandle>, WinError> {
+    let taken = remove_from_table(tickets);
+    if taken.len() != tickets.len() {
+        return Err(error(
+            ERROR_NOT_FOUND,
+            "a message names a handle that the first process does not hold",
+        ));
+    }
+    Ok(taken
+        .into_iter()
+        .map(|deposited| deposited.handle)
+        .collect())
+}
+
+/// Take the entries of those of `tickets` that are in the table out of it, in the same order.
+/// The caller drops them, and so closes their handles, without the lock on the table.
+fn remove_from_table(tickets: &[Ticket]) -> Vec<Deposited> {
     let mut table = TABLE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut handles = Vec::with_capacity(tickets.len());
-    for ticket in tickets {
-        match table.remove(ticket) {
-            Some(deposited) => handles.push(deposited.handle),
-            None => {
-                return Err(error(
-                    ERROR_NOT_FOUND,
-                    "a message names a handle that the first process does not hold",
-                ))
-            },
-        }
+    tickets
+        .iter()
+        .filter_map(|ticket| table.remove(ticket))
+        .collect()
+}
+
+/// Close the handles that a child left in the table, once [`GRACE_AFTER_A_CHILD`] has passed.
+/// `in_transit` is that child's count, by which its entries are known. The child has ended, so
+/// it adds none in the meantime.
+fn sweep_after_the_grace_period(in_transit: &Arc<AtomicUsize>) {
+    if in_transit.load(Ordering::SeqCst) == 0 {
+        return;
     }
-    Ok(handles)
+    thread::sleep(GRACE_AFTER_A_CHILD);
+    let left: Vec<Ticket> = TABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|(_, deposited)| {
+            deposited
+                .place
+                .as_ref()
+                .is_some_and(|place| Arc::ptr_eq(&place.0, in_transit))
+        })
+        .map(|(ticket, _)| *ticket)
+        .collect();
+    drop(remove_from_table(&left));
 }
 
 /// Exchange the tickets of a message that has been received for handles of this process, in the
@@ -514,11 +559,16 @@ impl ChildLink {
         self.child_end.as_raw_handle()
     }
 
-    /// Start to serve the child, on a thread of its own that ends when the child does.
+    /// Start to serve the child, on a thread of its own that ends when the child does. A second
+    /// thread waits for the end of the child's process.
     ///
     /// `process` is the child's process handle, as the call that started the child returned it.
-    /// A handle of its own with the right to duplicate handles and no other is kept until the
-    /// child has ended. This process's copy of the child's end is closed.
+    /// A handle of its own with the rights to duplicate handles and to wait for the process, and
+    /// no other, is kept until the child has ended. This process's copy of the child's end is
+    /// closed.
+    ///
+    /// [`GRACE_AFTER_A_CHILD`] after the child has ended, or after it has closed its end of the
+    /// control pipe, the handles that it deposited and nobody has redeemed are closed.
     pub fn serve(self, process: BorrowedHandle<'_>) -> io::Result<()> {
         let ChildLink { server, child_end } = self;
         let mut for_duplicating = INVALID_HANDLE_VALUE;
@@ -528,27 +578,43 @@ impl ChildLink {
                 HANDLE(process.as_raw_handle()),
                 CURRENT_PROCESS_HANDLE.as_raw(),
                 &mut for_duplicating,
-                PROCESS_DUP_HANDLE.0,
+                (PROCESS_DUP_HANDLE | PROCESS_SYNCHRONIZE).0,
                 false,
                 DUPLICATE_HANDLE_OPTIONS(0),
             )
         }?;
-        let process = WinHandle::new(for_duplicating);
+        let process = Arc::new(WinHandle::new(for_duplicating));
+        let in_transit = Arc::new(AtomicUsize::new(0));
         // With this copy closed, the pipe breaks when the child ends, and the thread with it.
         drop(child_end);
+
+        // Unless another process has the child's end by then: a child can deposit that handle
+        // like any other, and then its pipe outlives it. So the end of the process counts too.
+        let (ending, its_in_transit) = (Arc::clone(&process), Arc::clone(&in_transit));
+        thread::Builder::new()
+            .name("IpcHandleSweeper".to_owned())
+            .spawn(move || {
+                unsafe { WaitForSingleObject(ending.as_raw(), INFINITE) };
+                drop(ending);
+                sweep_after_the_grace_period(&its_in_transit);
+            })?;
         thread::Builder::new()
             .name("IpcHandleBroker".to_owned())
-            .spawn(move || serve_child(&server, &process))?;
+            .spawn(move || {
+                serve_child(&server, &process, &in_transit);
+                drop((server, process));
+                sweep_after_the_grace_period(&in_transit);
+            })?;
         Ok(())
     }
 }
 
-/// Answer a child's requests until its control pipe breaks, which is when the child has ended,
-/// or until it sends something that is not a request.
-fn serve_child(pipe: &WinHandle, process: &WinHandle) {
-    let in_transit = Arc::new(AtomicUsize::new(0));
+/// Answer a child's requests until its control pipe breaks, which is when nobody has the child's
+/// end any more, or until it sends something that is not a request. `in_transit` counts what the
+/// child has in the table.
+fn serve_child(pipe: &WinHandle, process: &WinHandle, in_transit: &Arc<AtomicUsize>) {
     while let Ok(request) = read_frame(pipe) {
-        let Some(answer) = answer_request(&request, process, &in_transit) else {
+        let Some(answer) = answer_request(&request, process, in_transit) else {
             break;
         };
         if write_frame(pipe, &answer).is_err() {
@@ -658,7 +724,7 @@ fn deposit_for_child(
         .zip(places)
         .map(|(handle, place)| Deposited {
             handle,
-            _place: Some(place),
+            place: Some(place),
         });
     Ok(deposit_in_table(deposited))
 }
@@ -933,6 +999,22 @@ pub(super) mod testing {
             write_frame(&self.0.pipe, bytes)?;
             read_frame(&self.0.pipe)
         }
+    }
+
+    /// Whether the handle of `ticket` is in the table of this process. It stays there.
+    pub(crate) fn is_in_table(ticket: &Ticket) -> bool {
+        TABLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(ticket)
+    }
+
+    /// Deposit this process's own end of its control pipe, `count` times. This process is a
+    /// child ([`enter_child`]).
+    pub(crate) fn deposit_own_control_pipe(count: usize) -> Vec<Ticket> {
+        let mut control = CONTROL.get().expect("a child").lock().unwrap();
+        let number = handle_to_number(&control.pipe);
+        control.deposit(&vec![number; count]).unwrap()
     }
 
     /// The two kinds of channel that a child asks for, and the most in one request.
