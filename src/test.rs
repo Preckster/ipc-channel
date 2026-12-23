@@ -7,7 +7,8 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 //
-// Changed in the fork Preckster/ipc-channel: see PRECK.md, topic `broker-handles`.
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`
+// and `receiver-refused`.
 
 use std::cell::RefCell;
 #[cfg(not(any(feature = "force-inprocess", target_os = "android", target_os = "ios")))]
@@ -527,6 +528,33 @@ fn router_simple_global() {
 
     // Shutdown the router, again(should be a no-op).
     ROUTER.shutdown();
+}
+
+/// Route `refused`, which a set of receivers refuses. Its callback must be dropped, as at the end
+/// of a channel, and the routes before it and after it must go on (topic `receiver-refused`).
+#[cfg(all(
+    not(feature = "force-inprocess"),
+    any(target_os = "windows", target_os = "linux")
+))]
+pub(crate) fn assert_only_its_own_route_ends(refused: IpcReceiver<String>) {
+    const PATIENCE: Duration = Duration::from_secs(10);
+    let router = RouterProxy::new();
+    let (before, receiver) = ipc::channel::<String>().unwrap();
+    let routed_before = router.route_ipc_receiver_to_new_crossbeam_receiver(receiver);
+
+    let routed = router.route_ipc_receiver_to_new_crossbeam_receiver(refused);
+    assert_eq!(
+        routed.recv_timeout(PATIENCE),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
+
+    let (after, receiver) = ipc::channel::<String>().unwrap();
+    let routed_after = router.route_ipc_receiver_to_new_crossbeam_receiver(receiver);
+    for (sender, routed) in [(before, routed_before), (after, routed_after)] {
+        sender.send("still here".to_owned()).unwrap();
+        assert_eq!(routed.recv_timeout(PATIENCE).unwrap(), "still here");
+    }
+    router.shutdown();
 }
 
 #[cfg_attr(not(feature = "enable-slow-tests"), ignore)]

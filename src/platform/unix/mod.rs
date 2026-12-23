@@ -6,6 +6,9 @@
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
+//
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`,
+// `untrusted-message` and `receiver-refused`.
 
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
@@ -540,12 +543,15 @@ impl OsIpcReceiverSet {
 
     pub fn add(&mut self, receiver: OsIpcReceiver) -> Result<u64, UnixError> {
         let last_index = self.incrementor.next().unwrap();
-        let fd = receiver.consume_fd();
+        // The receiver keeps the descriptor, and closes it, if it is refused here: a regular file
+        // cannot be polled, for example (topic `receiver-refused`).
+        let fd = receiver.fd.get();
         let fd_token = Token(fd as usize);
         let poll_entry = PollEntry { id: last_index, fd };
         self.poll
             .registry()
             .register(&mut SourceFd(&fd), fd_token, Interest::READABLE)?;
+        receiver.consume_fd();
         self.pollfds.insert(fd_token, poll_entry);
         Ok(last_index)
     }

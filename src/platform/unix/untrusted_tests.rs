@@ -4,7 +4,7 @@
 use super::*;
 use crate::ipc::{IpcBytesReceiver, IpcReceiver, IpcSharedMemory};
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 const HEADER: usize = 2 * mem::size_of::<usize>();
 
@@ -365,6 +365,53 @@ fn a_receiver_that_cannot_be_read_leaves_the_set_alone() {
             }
         }
     }
+}
+
+/// A receiver that is a regular file, which a set cannot poll, as it arrives in a message.
+fn receiver_that_is_a_file() -> IpcReceiver<String> {
+    let (carrier, carried) = channel().unwrap();
+    let file = OsIpcReceiver::from_fd(memfd(0, 0, 0).into_raw_fd());
+    carrier
+        .send(&[0], vec![OsIpcChannel::Receiver(file)], vec![])
+        .unwrap();
+    carried.recv().unwrap().to().unwrap()
+}
+
+/// The file behind a descriptor of this process, if it is open.
+fn inode(fd: c_int) -> Option<u64> {
+    let file = std::fs::metadata(format!("/proc/self/fd/{fd}")).ok()?;
+    Some(std::os::unix::fs::MetadataExt::ino(&file))
+}
+
+#[test]
+fn a_receiver_that_a_set_refuses_is_closed_and_leaves_the_set_alone() {
+    let (sender, receiver) = channel().unwrap();
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let honest = set.add(receiver).unwrap();
+
+    let file = OsIpcReceiver::from_fd(memfd(0, 0, 0).into_raw_fd());
+    let fd = file.fd.get();
+    let file_inode = inode(fd);
+    assert!(file_inode.is_some());
+    assert!(matches!(
+        set.add(file),
+        Err(UnixError::Errno(libc::EPERM))
+    ));
+    // The number may be another thread's by now, but not for the same file.
+    assert_ne!(inode(fd), file_inode);
+
+    sender.send(b"still here", vec![], vec![]).unwrap();
+    match &set.select().unwrap()[..] {
+        [OsIpcSelectionResult::DataReceived(id, message)] => {
+            assert_eq!((*id, &message.data[..]), (honest, &b"still here"[..]));
+        },
+        _ => panic!("one message was sent"),
+    }
+}
+
+#[test]
+fn a_receiver_that_a_set_refuses_ends_only_its_own_route() {
+    crate::test::assert_only_its_own_route_ends(receiver_that_is_a_file());
 }
 
 #[test]

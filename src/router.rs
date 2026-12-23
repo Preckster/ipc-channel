@@ -6,6 +6,9 @@
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
+//
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`
+// and `receiver-refused`.
 
 //! Routers allow converting IPC channels to crossbeam channels.
 //! The [RouterProxy] provides various methods to register
@@ -267,9 +270,15 @@ impl Router {
                     IpcSelectionResult::MessageReceived(id, _) if id == self.msg_wakeup_id => {
                         match self.msg_receiver.recv().unwrap() {
                             RouterMsg::AddRoute(receiver, handler) => {
-                                let new_receiver_id =
-                                    self.ipc_receiver_set.add_opaque(receiver).unwrap();
-                                self.handlers.insert(new_receiver_id, handler);
+                                match self.ipc_receiver_set.add_opaque(receiver) {
+                                    Ok(new_receiver_id) => {
+                                        self.handlers.insert(new_receiver_id, handler);
+                                    },
+                                    // The receiver may be whatever another process put into a
+                                    // message. Only its own route ends, as when its channel
+                                    // closes (topic `receiver-refused`).
+                                    Err(_) => drop(handler),
+                                }
                             },
                             RouterMsg::Shutdown(sender) => {
                                 sender
@@ -291,6 +300,9 @@ impl Router {
                                 (handler)(message);
                             },
                         }
+                    },
+                    IpcSelectionResult::ChannelClosed(id) if id == self.msg_wakeup_id => {
+                        panic!("the router's wake-up channel cannot be read; every route has ended")
                     },
                     IpcSelectionResult::ChannelClosed(id) => {
                         let _ = self.handlers.remove(&id).unwrap();
@@ -325,3 +337,7 @@ pub type TypedRouterMultiHandler<T> = Box<dyn FnMut(Result<T, SerDeError>) + Sen
 
 /// Like [RouterOneShotHandler] but includes the type that will be passed to the callback
 pub type TypedRouterOneShotHandler<T> = Box<dyn FnOnce(Result<T, SerDeError>) + Send>;
+
+#[cfg(test)]
+#[path = "router_tests.rs"]
+mod tests;

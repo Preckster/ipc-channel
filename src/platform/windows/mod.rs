@@ -8,7 +8,7 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
-// `large-send`, `receiver-set-drop` and `read-event`.
+// `large-send`, `receiver-set-drop`, `read-event` and `receiver-refused`.
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use postcard;
@@ -1604,7 +1604,18 @@ impl OsIpcReceiverSet {
                 );
                 self.closed_readers.push(entry_id);
             },
-            Err(err) => return Err(err),
+            // The handle may be whatever another process put into a message. It is closed here, and
+            // the set is as it was (topic `receiver-refused`).
+            Err(err) => {
+                win32_trace!(
+                    "[# {:?}] ReceiverSet add {:?} (refused), id {}: {:?}",
+                    self.iocp.as_raw(),
+                    reader.get_raw_handle(),
+                    entry_id,
+                    err
+                );
+                return Err(err);
+            },
         };
 
         Ok(entry_id)
