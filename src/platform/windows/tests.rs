@@ -13,11 +13,11 @@
 use std::cell::Cell;
 use std::io;
 use std::mem;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
-use std::process::Child;
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::process::{Child, Command, Stdio};
 use std::slice;
 use std::sync::{mpsc, Mutex, MutexGuard};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -27,7 +27,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE, SEC_RESERVE};
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess, GetProcessHandleCount};
 
-use super::broker::testing::{deposit_own_control_pipe, duplicate_child_end, is_in_table, Client};
+use super::broker::testing::{
+    deposit_own_control_pipe, duplicate_child_end, is_in_table, serve_on_threads,
+    serve_without_the_right_to_wait, Client,
+};
 use super::broker::{self, ChildLink, Ticket, Transfer};
 use super::{
     channel, write_buf, AtomicMode, MessageHeader, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
@@ -325,6 +328,134 @@ fn cross_process_a_child_cannot_keep_its_handles_in_transit_by_depositing_its_co
     for ticket in &tickets {
         wait_until_swept(ticket);
     }
+}
+
+fn wait_until_finished(thread: &JoinHandle<()>, what: &str) {
+    let started = Instant::now();
+    while !thread.is_finished() {
+        assert!(started.elapsed() < PATIENCE, "{what} is still there");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Another program, which waits for input until it is killed.
+fn some_process() -> Child {
+    Command::new("cmd.exe")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("a process")
+}
+
+/// Serve a child, do `before` with its end of the control pipe, which this process keeps, and end
+/// the child. Both of its threads must end, and the kept end must be cut off.
+fn assert_the_service_ends_with_the_process(before: impl FnOnce(&mut Client)) {
+    let mut process = some_process();
+    let link = ChildLink::new().expect("a control pipe");
+    let mut kept = Client::new(duplicate_child_end(&link));
+    let [serving, waiting] = serve_on_threads(link, process.as_handle());
+
+    // The child is served for as long as it lives.
+    let error = kept.redeem(&[[0xA5; 16]]).unwrap_err();
+    assert_eq!(error.code(), ERROR_NOT_FOUND.to_hresult());
+    before(&mut kept);
+    thread::sleep(Duration::from_millis(200));
+    assert!(!serving.is_finished() && !waiting.is_finished());
+
+    process.kill().unwrap();
+    process.wait().unwrap();
+    wait_until_finished(&serving, "the serving thread");
+    wait_until_finished(&waiting, "the waiting thread");
+    assert!(kept.deposit(&[u64::MAX]).is_err());
+}
+
+#[test]
+fn the_service_ends_with_the_process_while_it_waits_for_a_request() {
+    assert_the_service_ends_with_the_process(|_| ());
+}
+
+#[test]
+fn the_service_ends_with_the_process_while_it_waits_to_answer() {
+    // The answer is twice as long as the pipe's buffer, and nobody reads it.
+    assert_the_service_ends_with_the_process(|kept| kept.deposit_and_not_read(8192));
+}
+
+#[test]
+fn a_wait_that_fails_is_not_the_end_of_the_child() {
+    let link = ChildLink::new().expect("a control pipe");
+    let mut child = Client::new(duplicate_child_end(&link));
+    let this_process = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().0) };
+    let [serving, waiting] = serve_without_the_right_to_wait(link, this_process);
+    wait_until_finished(&waiting, "the waiting thread");
+
+    // The child is still served.
+    let event = new_event();
+    let tickets = child.deposit(&[number_of(&event)]).unwrap();
+    assert_eq!(broker::redeem(&tickets).unwrap().len(), 1);
+
+    // The end of its pipe still ends the service.
+    drop(child);
+    wait_until_finished(&serving, "the serving thread");
+}
+
+#[test]
+fn cross_process_a_process_that_keeps_the_control_pipe_of_a_dead_child_is_cut_off() {
+    if let Some(name) = get_channel_name_arg("child") {
+        // The child whose control pipe is kept. It is killed while it sleeps.
+        let to_parent = OsIpcSender::connect(name).unwrap();
+        let tickets = deposit_own_control_pipe(1);
+        to_parent
+            .send(tickets.as_flattened(), vec![], vec![])
+            .unwrap();
+        thread::sleep(PATIENCE);
+        unsafe {
+            libc::exit(1);
+        }
+    }
+    if let Some(name) = get_channel_name_arg("holder") {
+        // The process that keeps it.
+        let to_parent = OsIpcSender::connect(name).unwrap();
+        let (sender, receiver) = channel().unwrap();
+        to_parent
+            .send(b"", vec![OsIpcChannel::Sender(sender)], vec![])
+            .unwrap();
+        let ticket: Ticket = receiver.recv().unwrap().data[..].try_into().unwrap();
+        let mut handles = broker::redeem(&[ticket]).unwrap();
+        // SAFETY: the handle was just redeemed, and is given up here.
+        let kept = unsafe { OwnedHandle::from_raw_handle(handles[0].take_raw().0) };
+        let mut kept = Client::new(kept);
+
+        // While the child lives, its pipe is served, whoever writes into it.
+        let error = kept.redeem(&[[0xA5; 16]]).unwrap_err();
+        assert_eq!(error.code(), ERROR_NOT_FOUND.to_hresult());
+        to_parent.send(b"served", vec![], vec![]).unwrap();
+
+        kept.wait_until_cut_off();
+        assert!(kept.deposit(&[u64::MAX]).is_err());
+        to_parent.send(b"cut off", vec![], vec![]).unwrap();
+        unsafe {
+            libc::exit(0);
+        }
+    }
+
+    const TEST: &str =
+        "cross_process_a_process_that_keeps_the_control_pipe_of_a_dead_child_is_cut_off";
+    let (server, name) = OsIpcOneShotServer::new().unwrap();
+    let mut child = spawn_server(TEST, &[("child", &*name)]);
+    let (_from_child, ticket) = accept(server, &mut child);
+
+    let (server, name) = OsIpcOneShotServer::new().unwrap();
+    let mut holder = spawn_server(TEST, &[("holder", &*name)]);
+    let (from_holder, mut message) = accept(server, &mut holder);
+    let to_holder = message.os_ipc_channels[0].to_sender();
+    to_holder.send(&ticket.data, vec![], vec![]).unwrap();
+    assert_eq!(receive(&from_holder, &mut holder).data, b"served");
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(receive(&from_holder, &mut holder).data, b"cut off");
+    assert!(holder.wait().expect("the holder ends").success());
 }
 
 #[test]

@@ -77,28 +77,32 @@ use std::os::windows::io::{
     AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::thread;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use uuid::Uuid;
 use windows::core::{Error as WinError, PCSTR};
 use windows::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, ERROR_BAD_LENGTH,
-    ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA,
-    ERROR_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
+    ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_IO_PENDING,
+    ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileA, GetFileType, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE,
-    FILE_TYPE_PIPE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_MODE, FILE_TYPE_PIPE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    CreateNamedPipeA, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    CreateNamedPipeA, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE,
 };
 use windows::Win32::System::Threading::{
-    WaitForSingleObject, INFINITE, PROCESS_DUP_HANDLE, PROCESS_SYNCHRONIZE,
+    CreateEventA, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE,
+    PROCESS_SYNCHRONIZE,
 };
+use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
 use super::{
     dup_handle, large_send, make_pipe_id, make_pipe_name, move_handle_to_process, OsIpcReceiver,
@@ -412,7 +416,9 @@ pub fn enter_child(control: OwnedHandle) -> io::Result<()> {
         ));
     }
     CONTROL
-        .set(Mutex::new(ControlPipe { pipe: control }))
+        .set(Mutex::new(ControlPipe {
+            pipe: PipeEnd::of_a_child(control),
+        }))
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -426,9 +432,81 @@ pub fn is_child() -> bool {
     CONTROL.get().is_some()
 }
 
+/// One end of a control pipe. One thread at a time reads from it or writes to it.
+struct PipeEnd {
+    handle: WinHandle,
+    /// Only for the first process's end, which is made for overlapped operations: the event that
+    /// says that one has ended. Each read and write still waits for its own end, but another
+    /// thread can disconnect the pipe meanwhile ([`PipeEnd::disconnect`]). Windows does one
+    /// operation after the other on a handle that is not made so, and the call that disconnects
+    /// would then wait for the read that it is to end.
+    done: Option<WinHandle>,
+}
+
+impl PipeEnd {
+    fn of_a_child(handle: WinHandle) -> PipeEnd {
+        PipeEnd { handle, done: None }
+    }
+
+    /// `handle` was made with `FILE_FLAG_OVERLAPPED`.
+    fn of_the_first_process(handle: WinHandle) -> Result<PipeEnd, WinError> {
+        let done = WinHandle::new(unsafe { CreateEventA(None, true, false, None) }?);
+        Ok(PipeEnd {
+            handle,
+            done: Some(done),
+        })
+    }
+
+    /// Read some bytes, and say how many.
+    fn read(&self, buffer: &mut [u8]) -> Result<usize, WinError> {
+        self.transfer(|count, overlapped| unsafe {
+            ReadFile(self.handle.as_raw(), Some(buffer), count, overlapped)
+        })
+    }
+
+    /// Write some of `bytes`, and say how many.
+    fn write(&self, bytes: &[u8]) -> Result<usize, WinError> {
+        self.transfer(|count, overlapped| unsafe {
+            WriteFile(self.handle.as_raw(), Some(bytes), count, overlapped)
+        })
+    }
+
+    /// Begin one read or write with `begin`, and wait until it has ended. The caller borrows its
+    /// buffer for as long as this takes.
+    fn transfer(
+        &self,
+        begin: impl FnOnce(Option<*mut u32>, Option<*mut OVERLAPPED>) -> Result<(), WinError>,
+    ) -> Result<usize, WinError> {
+        let mut count: u32 = 0;
+        let Some(done) = &self.done else {
+            begin(Some(&mut count), None)?;
+            return Ok(count as usize);
+        };
+        let mut overlapped = OVERLAPPED {
+            hEvent: done.as_raw(),
+            ..Default::default()
+        };
+        let overlapped = &raw mut overlapped;
+        match begin(None, Some(overlapped)) {
+            Err(error) if error.code() != ERROR_IO_PENDING.to_hresult() => return Err(error),
+            _ => {},
+        }
+        // This waits for the event, so Windows is done with `overlapped` and the buffer after it.
+        unsafe { GetOverlappedResult(self.handle.as_raw(), overlapped, &mut count, true) }?;
+        Ok(count as usize)
+    }
+
+    /// Cut off whoever holds the other end: a read or write that waits, at either end, fails now,
+    /// and so does every later one. Only for the first process's end.
+    fn disconnect(&self) {
+        // This fails only for a pipe that is not connected, and that is what is wanted.
+        let _ = unsafe { DisconnectNamedPipe(self.handle.as_raw()) };
+    }
+}
+
 /// A child's end of its control pipe.
 struct ControlPipe {
-    pipe: WinHandle,
+    pipe: PipeEnd,
 }
 
 impl ControlPipe {
@@ -514,7 +592,7 @@ impl ControlPipe {
 /// number, and calls [`serve`](ChildLink::serve) with the child's process handle as soon as the
 /// child exists. The child passes the handle to [`enter_child`].
 pub struct ChildLink {
-    server: WinHandle,
+    server: PipeEnd,
     child_end: OwnedHandle,
 }
 
@@ -527,7 +605,7 @@ impl ChildLink {
         let server = unsafe {
             CreateNamedPipeA(
                 name,
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 CONTROL_BUFFER_SIZE,
@@ -537,6 +615,7 @@ impl ChildLink {
             )
         }
         .map(WinHandle::new)?;
+        let server = PipeEnd::of_the_first_process(server)?;
         let child_end = unsafe {
             CreateFileA(
                 name,
@@ -567,52 +646,91 @@ impl ChildLink {
     /// no other, is kept until the child has ended. This process's copy of the child's end is
     /// closed.
     ///
-    /// [`GRACE_AFTER_A_CHILD`] after the child has ended, or after it has closed its end of the
-    /// control pipe, the handles that it deposited and nobody has redeemed are closed.
+    /// Once the child's process has ended, its control pipe is disconnected, whoever else holds
+    /// the child's end by then. [`GRACE_AFTER_A_CHILD`] after the child has ended, or after it
+    /// has closed its end of the control pipe, the handles that it deposited and nobody has
+    /// redeemed are closed.
     pub fn serve(self, process: BorrowedHandle<'_>) -> io::Result<()> {
+        let process = process_handle(process, PROCESS_DUP_HANDLE | PROCESS_SYNCHRONIZE)?;
+        self.serve_on_threads(process).map(drop)
+    }
+
+    /// Start the thread that serves the child, and the one that waits for the end of `process`,
+    /// and return them in this order.
+    fn serve_on_threads(self, process: WinHandle) -> io::Result<[JoinHandle<()>; 2]> {
         let ChildLink { server, child_end } = self;
-        let mut for_duplicating = INVALID_HANDLE_VALUE;
-        unsafe {
-            DuplicateHandle(
-                CURRENT_PROCESS_HANDLE.as_raw(),
-                HANDLE(process.as_raw_handle()),
-                CURRENT_PROCESS_HANDLE.as_raw(),
-                &mut for_duplicating,
-                (PROCESS_DUP_HANDLE | PROCESS_SYNCHRONIZE).0,
-                false,
-                DUPLICATE_HANDLE_OPTIONS(0),
-            )
-        }?;
-        let process = Arc::new(WinHandle::new(for_duplicating));
+        let server = Arc::new(server);
+        let process = Arc::new(process);
         let in_transit = Arc::new(AtomicUsize::new(0));
         // With this copy closed, the pipe breaks when the child ends, and the thread with it.
         drop(child_end);
 
         // Unless another process has the child's end by then: a child can deposit that handle
         // like any other, and then its pipe outlives it. So the end of the process counts too.
-        let (ending, its_in_transit) = (Arc::clone(&process), Arc::clone(&in_transit));
-        thread::Builder::new()
+        // The waiting thread does not keep the server end open: it closes with the service.
+        let (ending, its_server) = (Arc::clone(&process), Arc::downgrade(&server));
+        let its_in_transit = Arc::clone(&in_transit);
+        let waiting = thread::Builder::new()
             .name("IpcHandleSweeper".to_owned())
-            .spawn(move || {
-                unsafe { WaitForSingleObject(ending.as_raw(), INFINITE) };
-                drop(ending);
-                sweep_after_the_grace_period(&its_in_transit);
-            })?;
-        thread::Builder::new()
+            .stack_size(STACK_OF_A_WAITING_THREAD)
+            .spawn(move || when_the_process_has_ended(ending, its_server, &its_in_transit))?;
+        let serving = thread::Builder::new()
             .name("IpcHandleBroker".to_owned())
             .spawn(move || {
                 serve_child(&server, &process, &in_transit);
                 drop((server, process));
                 sweep_after_the_grace_period(&in_transit);
             })?;
-        Ok(())
+        Ok([serving, waiting])
     }
 }
 
+/// The stack of the thread that waits for the end of a child: there is one for each child that
+/// lives, and it does next to nothing.
+const STACK_OF_A_WAITING_THREAD: usize = 64 * 1024;
+
+/// A handle of this process's own to `process`, with `rights` and no other.
+fn process_handle(
+    process: BorrowedHandle<'_>,
+    rights: PROCESS_ACCESS_RIGHTS,
+) -> Result<WinHandle, WinError> {
+    let mut handle = INVALID_HANDLE_VALUE;
+    unsafe {
+        DuplicateHandle(
+            CURRENT_PROCESS_HANDLE.as_raw(),
+            HANDLE(process.as_raw_handle()),
+            CURRENT_PROCESS_HANDLE.as_raw(),
+            &mut handle,
+            rights.0,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+    }?;
+    Ok(WinHandle::new(handle))
+}
+
+/// Wait for the end of a child's process, then end the service of its control pipe if there still
+/// is one, and close what the child left in the table.
+fn when_the_process_has_ended(
+    process: Arc<WinHandle>,
+    server: Weak<PipeEnd>,
+    in_transit: &Arc<AtomicUsize>,
+) {
+    if unsafe { WaitForSingleObject(process.as_raw(), INFINITE) } != WAIT_OBJECT_0 {
+        // The wait failed, so the child may well be alive. The end of its pipe still counts.
+        return;
+    }
+    drop(process);
+    if let Some(server) = server.upgrade() {
+        server.disconnect();
+    }
+    sweep_after_the_grace_period(in_transit);
+}
+
 /// Answer a child's requests until its control pipe breaks, which is when nobody has the child's
-/// end any more, or until it sends something that is not a request. `in_transit` counts what the
-/// child has in the table.
-fn serve_child(pipe: &WinHandle, process: &WinHandle, in_transit: &Arc<AtomicUsize>) {
+/// end any more or the child's process has ended, or until it sends something that is not a
+/// request. `in_transit` counts what the child has in the table.
+fn serve_child(pipe: &PipeEnd, process: &WinHandle, in_transit: &Arc<AtomicUsize>) {
     while let Ok(request) = read_frame(pipe) {
         let Some(answer) = answer_request(&request, process, in_transit) else {
             break;
@@ -839,7 +957,7 @@ pub fn channel_counts() -> ChannelCounts {
 }
 
 /// Write one request or answer: its length, then its bytes.
-fn write_frame(pipe: &WinHandle, bytes: &[u8]) -> Result<(), WinError> {
+fn write_frame(pipe: &PipeEnd, bytes: &[u8]) -> Result<(), WinError> {
     if bytes.len() > MAX_FRAME {
         return Err(error(ERROR_BAD_LENGTH, "a request on the control pipe"));
     }
@@ -848,45 +966,29 @@ fn write_frame(pipe: &WinHandle, bytes: &[u8]) -> Result<(), WinError> {
     frame.extend_from_slice(bytes);
     let mut written = 0;
     while written < frame.len() {
-        let mut count: u32 = 0;
-        unsafe {
-            WriteFile(
-                pipe.as_raw(),
-                Some(&frame[written..]),
-                Some(&mut count),
-                None,
-            )
-        }?;
+        let count = pipe.write(&frame[written..])?;
         if count == 0 {
             return Err(error(ERROR_BROKEN_PIPE, "the control pipe"));
         }
-        written += count as usize;
+        written += count;
     }
     Ok(())
 }
 
-fn read_exactly(pipe: &WinHandle, buffer: &mut [u8]) -> Result<(), WinError> {
+fn read_exactly(pipe: &PipeEnd, buffer: &mut [u8]) -> Result<(), WinError> {
     let mut read = 0;
     while read < buffer.len() {
-        let mut count: u32 = 0;
-        unsafe {
-            ReadFile(
-                pipe.as_raw(),
-                Some(&mut buffer[read..]),
-                Some(&mut count),
-                None,
-            )
-        }?;
+        let count = pipe.read(&mut buffer[read..])?;
         if count == 0 {
             return Err(error(ERROR_BROKEN_PIPE, "the control pipe"));
         }
-        read += count as usize;
+        read += count;
     }
     Ok(())
 }
 
 /// Read one request or answer.
-fn read_frame(pipe: &WinHandle) -> Result<Vec<u8>, WinError> {
+fn read_frame(pipe: &PipeEnd) -> Result<Vec<u8>, WinError> {
     let mut length = [0u8; 4];
     read_exactly(pipe, &mut length)?;
     let length = u32::from_le_bytes(length) as usize;
@@ -964,7 +1066,7 @@ pub(super) mod testing {
     impl Client {
         pub(crate) fn new(control: OwnedHandle) -> Client {
             Client(ControlPipe {
-                pipe: WinHandle::new(HANDLE(control.into_raw_handle())),
+                pipe: PipeEnd::of_a_child(WinHandle::new(HANDLE(control.into_raw_handle()))),
             })
         }
 
@@ -999,6 +1101,39 @@ pub(super) mod testing {
             write_frame(&self.0.pipe, bytes)?;
             read_frame(&self.0.pipe)
         }
+
+        /// Ask to deposit `count` times no handle, and leave the answer in the pipe.
+        pub(crate) fn deposit_and_not_read(&mut self, count: usize) {
+            let mut request = vec![OP_DEPOSIT];
+            request.extend_from_slice(&(count as u32).to_le_bytes());
+            request.resize(5 + count * 8, 0xFF);
+            write_frame(&self.0.pipe, &request).unwrap();
+        }
+
+        /// Wait for bytes that nobody asked for, until the pipe fails.
+        pub(crate) fn wait_until_cut_off(&mut self) {
+            read_frame(&self.0.pipe).expect_err("nothing was asked for");
+        }
+    }
+
+    /// Serve `link` for `process`, as [`ChildLink::serve`] does. Returns the serving thread and
+    /// the waiting one.
+    pub(crate) fn serve_on_threads(
+        link: ChildLink,
+        process: BorrowedHandle<'_>,
+    ) -> [JoinHandle<()>; 2] {
+        let rights = PROCESS_DUP_HANDLE | PROCESS_SYNCHRONIZE;
+        link.serve_on_threads(process_handle(process, rights).unwrap())
+            .unwrap()
+    }
+
+    /// The same, with a handle that cannot be waited for.
+    pub(crate) fn serve_without_the_right_to_wait(
+        link: ChildLink,
+        process: BorrowedHandle<'_>,
+    ) -> [JoinHandle<()>; 2] {
+        link.serve_on_threads(process_handle(process, PROCESS_DUP_HANDLE).unwrap())
+            .unwrap()
     }
 
     /// Whether the handle of `ticket` is in the table of this process. It stays there.
@@ -1013,7 +1148,7 @@ pub(super) mod testing {
     /// child ([`enter_child`]).
     pub(crate) fn deposit_own_control_pipe(count: usize) -> Vec<Ticket> {
         let mut control = CONTROL.get().expect("a child").lock().unwrap();
-        let number = handle_to_number(&control.pipe);
+        let number = handle_to_number(&control.pipe.handle);
         control.deposit(&vec![number; count]).unwrap()
     }
 
