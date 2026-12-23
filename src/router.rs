@@ -58,10 +58,21 @@ impl RouterProxy {
         // Router proxy takes both sending ends.
         let (msg_sender, msg_receiver) = crossbeam_channel::unbounded();
         let (wakeup_sender, wakeup_receiver) = ipc::channel()?;
-        let mut router = Router::new(msg_receiver, wakeup_receiver)?;
+        // The router is made on its own thread: on Windows it cannot be sent to another one,
+        // and it has started to read on the thread that made it.
+        let (ready_sender, ready_receiver) = crossbeam_channel::bounded(1);
         let handle = thread::Builder::new()
             .name("router-proxy".to_string())
-            .spawn(move || router.run())?;
+            .spawn(move || match Router::new(msg_receiver, wakeup_receiver) {
+                Ok(mut router) => {
+                    let _ = ready_sender.send(Ok(()));
+                    router.run();
+                },
+                Err(error) => {
+                    let _ = ready_sender.send(Err(error));
+                },
+            })?;
+        ready_receiver.recv().map_err(io::Error::other)??;
         Ok(RouterProxy {
             comm: Mutex::new(RouterProxyComm {
                 msg_sender,
