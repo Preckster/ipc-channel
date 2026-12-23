@@ -14,6 +14,7 @@
 //! access the `RouterProxy` methods (via `ROUTER`'s `Deref` for `RouterProxy`.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::{LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -46,23 +47,29 @@ impl Drop for RouterProxy {
 #[allow(clippy::new_without_default)]
 impl RouterProxy {
     pub fn new() -> RouterProxy {
+        RouterProxy::try_new().expect("Failed to start a router")
+    }
+
+    /// Like [new](RouterProxy::new), but an error, and not a panic, if the router cannot be
+    /// made: a process at its limit on open descriptors.
+    pub fn try_new() -> io::Result<RouterProxy> {
         // Router acts like a receiver, running in its own thread with both
         // receiver ends.
         // Router proxy takes both sending ends.
         let (msg_sender, msg_receiver) = crossbeam_channel::unbounded();
-        let (wakeup_sender, wakeup_receiver) = ipc::channel().unwrap();
+        let (wakeup_sender, wakeup_receiver) = ipc::channel()?;
+        let mut router = Router::new(msg_receiver, wakeup_receiver)?;
         let handle = thread::Builder::new()
             .name("router-proxy".to_string())
-            .spawn(move || Router::new(msg_receiver, wakeup_receiver).run())
-            .expect("Failed to spawn router proxy thread");
-        RouterProxy {
+            .spawn(move || router.run())?;
+        Ok(RouterProxy {
             comm: Mutex::new(RouterProxyComm {
                 msg_sender,
                 wakeup_sender,
                 shutdown: false,
                 handle: Some(handle),
             }),
-        }
+        })
     }
 
     /// Add a new (receiver, callback) pair to the router, and send a wakeup message
@@ -165,7 +172,13 @@ impl RouterProxy {
     {
         self.add_typed_route(
             ipc_receiver,
-            Box::new(move |message| drop(crossbeam_sender.send(message.unwrap()))),
+            // A message that does not read is dropped; it does not end the router, which
+            // serves every other route.
+            Box::new(move |message| {
+                if let Ok(message) = message {
+                    drop(crossbeam_sender.send(message));
+                }
+            }),
         )
     }
 
@@ -205,15 +218,18 @@ struct Router {
 }
 
 impl Router {
-    fn new(msg_receiver: Receiver<RouterMsg>, wakeup_receiver: IpcReceiver<()>) -> Router {
-        let mut ipc_receiver_set = IpcReceiverSet::new().unwrap();
-        let msg_wakeup_id = ipc_receiver_set.add(wakeup_receiver).unwrap();
-        Router {
+    fn new(
+        msg_receiver: Receiver<RouterMsg>,
+        wakeup_receiver: IpcReceiver<()>,
+    ) -> io::Result<Router> {
+        let mut ipc_receiver_set = IpcReceiverSet::new()?;
+        let msg_wakeup_id = ipc_receiver_set.add(wakeup_receiver)?;
+        Ok(Router {
             msg_receiver,
             msg_wakeup_id,
             ipc_receiver_set,
             handlers: HashMap::new(),
-        }
+        })
     }
 
     /// Continuously loop waiting for wakeup signals from router proxy.

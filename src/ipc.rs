@@ -30,7 +30,7 @@ use std::time::Duration;
 mod handle;
 
 thread_local! {
-    static OS_IPC_CHANNELS_FOR_DESERIALIZATION: RefCell<Vec<OsOpaqueIpcChannel>> =
+    static OS_IPC_CHANNELS_FOR_DESERIALIZATION: RefCell<Vec<Option<OsOpaqueIpcChannel>>> =
         const { RefCell::new(Vec::new()) };
 
     static OS_IPC_SHARED_MEMORY_REGIONS_FOR_DESERIALIZATION:
@@ -717,6 +717,8 @@ pub struct IpcMessage {
     pub(crate) data: Vec<u8>,
     pub(crate) os_ipc_channels: Vec<OsOpaqueIpcChannel>,
     pub(crate) os_ipc_shared_memory_regions: Vec<OsIpcSharedMemory>,
+    /// The message arrived without some of its descriptors: it cannot be read.
+    descriptors_lost: bool,
 }
 
 impl IpcMessage {
@@ -727,6 +729,25 @@ impl IpcMessage {
             data,
             os_ipc_channels: vec![],
             os_ipc_shared_memory_regions: vec![],
+            descriptors_lost: false,
+        }
+    }
+
+    /// A message that arrived without all of its descriptors, because this process could not
+    /// take them. It holds nothing, and [`IpcMessage::to`] fails.
+    #[cfg(all(
+        not(feature = "force-inprocess"),
+        any(
+            target_os = "linux",
+            target_os = "openbsd",
+            target_os = "freebsd",
+            target_os = "illumos",
+        )
+    ))]
+    pub(crate) fn descriptors_lost() -> Self {
+        Self {
+            descriptors_lost: true,
+            ..Self::from_data(Vec::new())
         }
     }
 }
@@ -750,6 +771,7 @@ impl IpcMessage {
             data,
             os_ipc_channels,
             os_ipc_shared_memory_regions,
+            descriptors_lost: false,
         }
     }
 
@@ -758,11 +780,15 @@ impl IpcMessage {
     where
         T: for<'de> Deserialize<'de> + Serialize,
     {
+        if self.descriptors_lost {
+            return Err(SerDeError(postcard::Error::SerdeDeCustom));
+        }
         OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
             OS_IPC_SHARED_MEMORY_REGIONS_FOR_DESERIALIZATION.with(
                 |os_ipc_shared_memory_regions_for_deserialization| {
                     // Setup the thread local memory for deserialization to take it.
-                    *os_ipc_channels_for_deserialization.borrow_mut() = self.os_ipc_channels;
+                    *os_ipc_channels_for_deserialization.borrow_mut() =
+                        self.os_ipc_channels.into_iter().map(Some).collect();
                     *os_ipc_shared_memory_regions_for_deserialization.borrow_mut() = self
                         .os_ipc_shared_memory_regions
                         .into_iter()
@@ -1008,6 +1034,18 @@ impl IpcBytesSender {
     }
 }
 
+/// The channel at `index` of the message that is being read. The index is the sender's to write:
+/// one that the message has no descriptor for, or that was taken already, is an error.
+fn take_channel(index: usize) -> Result<OsOpaqueIpcChannel, String> {
+    OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|channels| {
+        channels
+            .borrow_mut()
+            .get_mut(index)
+            .and_then(Option::take)
+            .ok_or_else(|| format!("the message has no channel {index} to take"))
+    })
+}
+
 fn serialize_os_ipc_sender<S>(os_ipc_sender: &OsIpcSender, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
@@ -1026,11 +1064,9 @@ where
     D: Deserializer<'de>,
 {
     let index: usize = Deserialize::deserialize(deserializer)?;
-    OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
-        // FIXME(pcwalton): This could panic if the data was corrupt and the index was out of
-        // bounds. We should return an `Err` result instead.
-        Ok(os_ipc_channels_for_deserialization.borrow_mut()[index].to_sender())
-    })
+    take_channel(index)
+        .map(|mut channel| channel.to_sender())
+        .map_err(D::Error::custom)
 }
 
 fn serialize_os_ipc_receiver<S>(
@@ -1055,9 +1091,7 @@ where
 {
     let index: usize = Deserialize::deserialize(deserializer)?;
 
-    OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
-        // FIXME(pcwalton): This could panic if the data was corrupt and the index was out
-        // of bounds. We should return an `Err` result instead.
-        Ok(os_ipc_channels_for_deserialization.borrow_mut()[index].to_receiver())
-    })
+    take_channel(index)
+        .map(|mut channel| channel.to_receiver())
+        .map_err(D::Error::custom)
 }
