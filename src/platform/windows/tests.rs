@@ -30,7 +30,7 @@ use super::broker::testing::{deposit_own_control_pipe, duplicate_child_end, is_i
 use super::broker::{self, ChildLink, Ticket, Transfer};
 use super::{
     channel, write_buf, AtomicMode, MessageHeader, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
-    OsIpcReceiverSet, OsIpcSelectionResult, OsIpcSender, OutOfBandMessage, WinHandle,
+    OsIpcReceiverSet, OsIpcSelectionResult, OsIpcSender, OutOfBandMessage, WinHandle, WinIpcError,
 };
 use crate::ipc::{self, IpcMessage, IpcReceiver, IpcSender};
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
@@ -489,10 +489,9 @@ fn a_message_whose_handles_cannot_be_had_is_an_error_and_is_gone() {
 
     assert_eq!(receiver.recv().unwrap().data, b"first");
     for _ in 0..2 {
-        let error = receiver.recv().unwrap_err();
         assert!(
-            !error.channel_is_closed(),
-            "it is an error, not the end of the channel"
+            receiver.recv().unwrap().to::<()>().is_err(),
+            "a message that does not read, not the end of the channel"
         );
     }
     // The messages that failed are gone, and the channel goes on.
@@ -525,12 +524,31 @@ fn send_region(sender: &OsIpcSender, handle: &WinHandle, stated: u64) {
     send_with_oob_bytes(sender, b"region", &postcard::to_allocvec(&oob).unwrap());
 }
 
-/// The next message is an error, not the end of the channel, and the one after it is good.
-fn assert_refused(sender: &OsIpcSender, receiver: &OsIpcReceiver, what: &str) {
-    sender.send(b"next", vec![], vec![]).unwrap();
-    let error = receiver.recv().expect_err(what);
-    assert!(!error.channel_is_closed(), "{what}");
-    assert_eq!(receiver.recv().unwrap().data, b"next", "{what}");
+/// The message that `refused` sends arrives as one that does not read, and not as an error of the
+/// channel, whichever way it is received; the one after it is good. What `refused` returns is kept
+/// until then.
+fn assert_refused<T>(
+    sender: &OsIpcSender,
+    receiver: &OsIpcReceiver,
+    what: &str,
+    refused: impl Fn(&OsIpcSender) -> T,
+) {
+    type Receive = fn(&OsIpcReceiver) -> Result<IpcMessage, WinIpcError>;
+    let ways: [(&str, Receive); 3] = [
+        ("recv", |receiver| receiver.recv()),
+        ("try_recv", |receiver| receiver.try_recv()),
+        ("try_recv_timeout", |receiver| {
+            receiver.try_recv_timeout(PATIENCE)
+        }),
+    ];
+    for (way, receive) in ways {
+        let _kept = refused(sender);
+        sender.send(b"next", vec![], vec![]).unwrap();
+        let message = receive(receiver).unwrap_or_else(|error| panic!("{what}, {way}: {error}"));
+        // No bytes at all read as `()`, so this fails only for a message that is marked.
+        assert!(message.to::<()>().is_err(), "{what}, {way}");
+        assert_eq!(receive(receiver).unwrap().data, b"next", "{what}, {way}");
+    }
 }
 
 #[test]
@@ -543,33 +561,50 @@ fn a_region_that_is_not_as_long_as_stated_is_refused() {
         4096
     );
 
-    send_region(&sender, &section(4096, 0), 1 << 20);
-    assert_refused(&sender, &receiver, "shorter than stated");
+    assert_refused(&sender, &receiver, "shorter than stated", |sender| {
+        send_region(sender, &section(4096, 0), 1 << 20)
+    });
+    assert_refused(&sender, &receiver, "only reserved", |sender| {
+        send_region(sender, &section(1 << 20, SEC_RESERVE.0), 4096)
+    });
+    assert_refused(&sender, &receiver, "no section", |sender| {
+        send_region(sender, &new_event(), 4096)
+    });
+    assert_refused(&sender, &receiver, "beyond the bound", |sender| {
+        send_region(sender, &section(4096, 0), MAX_SHARED_LEN as u64 + 1)
+    });
+}
 
-    send_region(&sender, &section(1 << 20, SEC_RESERVE.0), 4096);
-    assert_refused(&sender, &receiver, "only reserved");
+/// A message whose data, `stated` bytes, is to come through a channel of its own. Returns the
+/// sending end of that channel, into which nothing was written.
+fn send_stated_data(sender: &OsIpcSender, stated: u64) -> OsIpcSender {
+    let (rest_sender, rest_receiver) = channel().unwrap();
+    let handle = rest_receiver.reader.into_inner().handle.take();
+    let tickets = broker::deposit(vec![Transfer::Move(handle)]).unwrap();
+    let oob = OutOfBandMessage {
+        channel_tickets: vec![],
+        shmem_tickets: vec![],
+        big_data_receiver_ticket: Some((tickets[0], stated)),
+    };
+    send_with_oob_bytes(sender, b"", &postcard::to_allocvec(&oob).unwrap());
+    rest_sender
+}
 
-    send_region(&sender, &new_event(), 4096);
-    assert_refused(&sender, &receiver, "no section");
-
-    send_region(&sender, &section(4096, 0), MAX_SHARED_LEN as u64 + 1);
-    assert_refused(&sender, &receiver, "beyond the bound");
+#[test]
+fn data_that_ends_early_is_refused() {
+    let (sender, receiver) = channel().unwrap();
+    assert_refused(&sender, &receiver, "no data", |sender| {
+        drop(send_stated_data(sender, 1 << 20))
+    });
 }
 
 #[test]
 fn a_stated_length_of_data_beyond_the_bound_is_refused() {
     let (sender, receiver) = channel().unwrap();
     for stated in [MAX_MESSAGE_LEN as u64 + 1, 1 << 40] {
-        let (_rest_sender, rest_receiver) = channel().unwrap();
-        let handle = rest_receiver.reader.into_inner().handle.take();
-        let tickets = broker::deposit(vec![Transfer::Move(handle)]).unwrap();
-        let oob = OutOfBandMessage {
-            channel_tickets: vec![],
-            shmem_tickets: vec![],
-            big_data_receiver_ticket: Some((tickets[0], stated)),
-        };
-        send_with_oob_bytes(&sender, b"", &postcard::to_allocvec(&oob).unwrap());
-        assert_refused(&sender, &receiver, "beyond the bound");
+        assert_refused(&sender, &receiver, "beyond the bound", |sender| {
+            send_stated_data(sender, stated)
+        });
     }
 
     // A length in the header that no sender of this library writes: nothing after it can be

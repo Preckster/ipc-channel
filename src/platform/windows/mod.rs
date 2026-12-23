@@ -1205,8 +1205,12 @@ impl OsIpcReceiver {
         loop {
             // First, try to fetch a message, in case we have one pending
             // in the reader's receive buffer
-            if let Some(ipc_message) = reader.get_message()? {
-                return Ok(ipc_message);
+            match reader.get_message() {
+                Ok(Some(ipc_message)) => return Ok(ipc_message),
+                Ok(None) => {},
+                Err(WinIpcError::ChannelClosed) => return Err(WinIpcError::ChannelClosed),
+                // As in `select()`: an error for that message, not for the channel.
+                Err(_) => return Ok(IpcMessage::unreadable()),
             }
 
             // Then, issue a read if we don't have one already in flight.
