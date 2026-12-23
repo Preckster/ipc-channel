@@ -422,6 +422,10 @@ impl OsIpcSender {
         let (dedicated_tx, dedicated_rx) = channel()?;
         // Extract FD handle without consuming the Receiver, so the FD doesn't get closed.
         fds.push(dedicated_rx.fd.get());
+        // Our copy is closed as soon as the first fragment has taken one to the receiver: if the
+        // receiver then drops its copy, or cannot take it, the followup sends fail. While we held
+        // one they would block for ever.
+        let mut dedicated_rx = Some(dedicated_rx);
 
         // Split up the packet into fragments.
         let mut byte_position = 0;
@@ -457,6 +461,7 @@ impl OsIpcSender {
             }
 
             byte_position = end_byte_position;
+            drop(dedicated_rx.take());
         }
 
         Ok(())
@@ -657,12 +662,13 @@ pub struct OsOpaqueIpcChannel {
 
 impl Drop for OsOpaqueIpcChannel {
     fn drop(&mut self) {
-        // Make sure we don't leak!
-        //
-        // The `OsOpaqueIpcChannel` objects should always be used,
-        // i.e. converted with `to_sender()` or `to_receiver()` --
-        // so the value should already be unset before the object gets dropped.
-        debug_assert!(self.fd == -1);
+        // Close what nobody took with `to_sender()` or `to_receiver()`: the channels of a
+        // message that was not read, or not read to its end.
+        if self.fd != -1 {
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
     }
 }
 
@@ -1049,6 +1055,8 @@ enum BlockingMode {
 #[allow(clippy::uninit_vec, clippy::type_complexity)]
 fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError> {
     let (mut channels, mut shared_memory_regions) = (Vec::new(), Vec::new());
+    // Whether the kernel could not give this process every descriptor of the message.
+    let mut descriptors_lost = false;
 
     // First fragments begins with a header recording the total data length.
     //
@@ -1121,6 +1129,9 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
                 }
                 shared_memory_regions.push(OsIpcSharedMemory::from_fd(fd));
             }
+            // The kernel cuts the control data short, and closes what is left over, when this
+            // process is at its limit on open descriptors (`EMFILE` is not reported).
+            descriptors_lost |= cmsg.msghdr.msg_flags & libc::MSG_CTRUNC != 0;
 
             if bytes_read >= mem::size_of_val(&fragment_size) && bytes_read == fragment_size {
                 break;
@@ -1132,6 +1143,15 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
 
         main_data_buffer
             .set_len(bytes_read - mem::size_of_val(&fragment_size) - mem::size_of_val(&total_size));
+    }
+
+    // A message that is missing descriptors is refused whole: what did arrive is closed here
+    // (by the `Drop` of each), and the caller gets a message that cannot be read. The last
+    // descriptor of a message that was sent in fragments is the channel that the rest comes
+    // through, which is lost with the others: the rest is not read, and its sender is told that
+    // nobody receives it. The channel itself stays in step, one datagram for each first fragment.
+    if descriptors_lost {
+        return Ok(IpcMessage::descriptors_lost());
     }
 
     if total_size == main_data_buffer.len() {
@@ -1147,7 +1167,11 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
     //
     // The initial fragment carries the receive end of a dedicated channel
     // through which all the remaining fragments will be coming in.
-    let dedicated_rx = channels.pop().unwrap().to_receiver();
+    let Some(mut dedicated_rx) = channels.pop() else {
+        // Not what this library sends: a first fragment of several without its channel.
+        return Ok(IpcMessage::descriptors_lost());
+    };
+    let dedicated_rx = dedicated_rx.to_receiver();
 
     // Extend the buffer to hold the entire message, without initialising the memory.
     let len = main_data_buffer.len();
