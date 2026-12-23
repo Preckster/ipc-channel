@@ -945,7 +945,9 @@ fn a_read_that_gets_no_event_keeps_the_part_of_a_message_that_has_come() {
     {
         let mut reader = receiver.reader.borrow_mut();
         reader.start_read().unwrap();
-        reader.fetch_async_result(super::BlockingMode::Blocking).unwrap();
+        reader
+            .fetch_async_result(super::BlockingMode::Blocking)
+            .unwrap();
     }
     assert_unharmed_without_an_event(&receiver, |r| r.recv(), part);
 
