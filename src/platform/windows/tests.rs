@@ -28,7 +28,7 @@ use super::broker::testing::{duplicate_child_end, Client};
 use super::broker::{self, ChildLink, Ticket, Transfer};
 use super::{
     channel, write_buf, AtomicMode, MessageHeader, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
-    OsIpcSender, OutOfBandMessage, WinHandle,
+    OsIpcReceiverSet, OsIpcSelectionResult, OsIpcSender, OutOfBandMessage, WinHandle,
 };
 use crate::ipc::{self, IpcMessage, IpcReceiver, IpcSender};
 use crate::platform::OsIpcSharedMemory;
@@ -521,6 +521,160 @@ fn cross_process_receiving_end_as_an_inherited_handle() {
     assert_eq!(hear(&from_child, &mut child), "heard the second");
     drop(to_child);
     assert!(child.wait().expect("the child ends").success());
+}
+
+/// A set of two receivers, and their sending ends.
+fn set_of_two() -> (OsIpcReceiverSet, OsIpcSender, OsIpcSender) {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let (first_sender, first) = channel().unwrap();
+    let (second_sender, second) = channel().unwrap();
+    set.add(first).unwrap();
+    set.add(second).unwrap();
+    (set, first_sender, second_sender)
+}
+
+#[test]
+fn a_set_can_be_dropped_while_a_message_waits_in_it() {
+    // The message ends the read of the one receiver, and the packet that says so waits in the
+    // set. The read of the other is still going on when the set is dropped.
+    let (set, first, _second) = set_of_two();
+    first.send(b"never selected", vec![], vec![]).unwrap();
+    drop(set);
+    assert!(first.send(b"nobody", vec![], vec![]).is_err());
+
+    // The same with the receivers the other way round.
+    let (set, _first, second) = set_of_two();
+    second.send(b"never selected", vec![], vec![]).unwrap();
+    drop(set);
+    assert!(second.send(b"nobody", vec![], vec![]).is_err());
+}
+
+#[test]
+fn a_set_can_be_dropped_while_the_end_of_a_channel_waits_in_it() {
+    let (set, first, second) = set_of_two();
+    drop(first);
+    drop(set);
+    assert!(second.send(b"nobody", vec![], vec![]).is_err());
+}
+
+#[test]
+fn a_message_that_comes_as_its_read_is_given_up_is_not_lost() {
+    // `try_recv_timeout` gives its read up when the time has passed. Here the message comes just
+    // before that: it ends the read, so there is nothing left to cancel.
+    let (sender, receiver) = channel().unwrap();
+    receiver.reader.borrow_mut().start_read().unwrap();
+    sender.send(b"first", vec![], vec![]).unwrap();
+    receiver.reader.borrow_mut().cancel_io();
+    sender.send(b"second", vec![], vec![]).unwrap();
+    assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"first");
+    assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"second");
+}
+
+/// Run `test` on a thread of its own, and fail if it has not ended after five seconds. A set
+/// cannot move to another thread, so the test makes it there.
+fn ends_in_time(test: impl FnOnce() + Send + 'static) {
+    let (done, is_done) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        test();
+        let _ = done.send(());
+    });
+    if let Err(mpsc::RecvTimeoutError::Timeout) = is_done.recv_timeout(Duration::from_secs(5)) {
+        panic!("it has not ended after five seconds");
+    }
+    thread.join().expect("the test on the thread passes");
+}
+
+/// A receiver whose read began outside a set and has ended with the message "early".
+fn read_before_it_is_added() -> (OsIpcSender, OsIpcReceiver) {
+    let (sender, receiver) = channel().unwrap();
+    assert!(receiver.try_recv().is_err(), "nothing was sent yet");
+    sender.send(b"early", vec![], vec![]).unwrap();
+    (sender, receiver)
+}
+
+/// What one `select` reports: the data of each message, and `None` for the end of a channel.
+fn selected(set: &mut OsIpcReceiverSet) -> Vec<Option<Vec<u8>>> {
+    set.select()
+        .unwrap()
+        .into_iter()
+        .map(|result| match result {
+            OsIpcSelectionResult::DataReceived(_, message) => Some(message.data),
+            OsIpcSelectionResult::ChannelClosed(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_set_can_be_dropped_after_a_receiver_was_added_whose_read_had_ended() {
+    ends_in_time(|| {
+        let (_sender, receiver) = read_before_it_is_added();
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        set.add(receiver).unwrap();
+        drop(set);
+    });
+}
+
+#[test]
+fn a_set_reports_a_message_that_was_read_before_its_receiver_was_added() {
+    ends_in_time(|| {
+        let (sender, receiver) = read_before_it_is_added();
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        set.add(receiver).unwrap();
+        assert_eq!(selected(&mut set), [Some(b"early".to_vec())]);
+        // From then on it is a receiver like any other.
+        sender.send(b"later", vec![], vec![]).unwrap();
+        assert_eq!(selected(&mut set), [Some(b"later".to_vec())]);
+        drop(sender);
+        assert_eq!(selected(&mut set), [None]);
+    });
+}
+
+#[test]
+fn a_set_takes_a_receiver_whose_read_still_waits() {
+    ends_in_time(|| {
+        let (sender, receiver) = channel().unwrap();
+        assert!(receiver.try_recv().is_err(), "nothing was sent yet");
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        set.add(receiver).unwrap();
+        sender.send(b"later", vec![], vec![]).unwrap();
+        assert_eq!(selected(&mut set), [Some(b"later".to_vec())]);
+    });
+}
+
+#[test]
+fn a_set_reports_a_message_that_waits_in_the_buffer_of_its_receiver() {
+    ends_in_time(|| {
+        // Both messages are in the pipe before the first read, which takes the bytes of both.
+        let (sender, receiver) = channel().unwrap();
+        sender.send(b"first", vec![], vec![]).unwrap();
+        sender.send(b"second", vec![], vec![]).unwrap();
+        assert_eq!(receiver.recv().unwrap().data, b"first");
+        // The channel has ended as well, which must not hide the message.
+        drop(sender);
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        set.add(receiver).unwrap();
+        let mut reported = Vec::new();
+        while reported.last() != Some(&None) {
+            reported.extend(selected(&mut set));
+        }
+        assert_eq!(reported, [Some(b"second".to_vec()), None]);
+    });
+}
+
+#[test]
+fn a_message_in_the_buffer_of_a_receiver_that_is_sent_is_lost() {
+    // This is how it is, also in ipc-channel, and not how it should be: only the handle travels.
+    // A change to it is to show here.
+    let (sender, receiver) = ipc::channel::<String>().unwrap();
+    sender.send("first".to_owned()).unwrap();
+    sender.send("in the buffer".to_owned()).unwrap();
+    assert_eq!(receiver.recv().unwrap(), "first");
+
+    let (carrier, carried) = ipc::channel::<IpcReceiver<String>>().unwrap();
+    carrier.send(receiver).unwrap();
+    let receiver = carried.recv().unwrap();
+    sender.send("in the pipe".to_owned()).unwrap();
+    assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap(), "in the pipe");
 }
 
 #[path = "large_send_tests.rs"]
