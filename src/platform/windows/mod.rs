@@ -985,7 +985,12 @@ impl MessageReader {
         Ok(IpcMessage::new(buf_data, channels, shmems))
     }
 
+    /// Afterwards a read is in flight, unless bytes wait in `read_buf`: those come first.
     fn add_to_iocp(&mut self, iocp: &WinHandle, entry_id: u64) -> Result<(), WinIpcError> {
+        // A `try_recv` that found nothing leaves a read in flight, which was issued without the
+        // IOCP and holds the handle. It must not cross into the set (topic `receiver-set-drop`).
+        self.cancel_io();
+
         unsafe {
             assert!(self.entry_id.is_none());
 
@@ -999,6 +1004,10 @@ impl MessageReader {
         }
 
         self.entry_id = Some(entry_id);
+
+        if !self.read_buf.is_empty() {
+            return Ok(());
+        }
 
         // The readers in the IOCP need to have async reads in flight,
         // so they can actually get completion events --
@@ -1473,6 +1482,12 @@ pub struct OsIpcReceiverSet {
     /// The set of receivers, stored as MessageReaders.
     readers: Vec<MessageReader>,
 
+    /// Readers that had bytes in their buffer when they were added, and have no read in flight.
+    ///
+    /// No completion packet will tell of those bytes, so the next `select()` calls look at these
+    /// readers first (topic `receiver-set-drop`).
+    unread: Vec<MessageReader>,
+
     /// Readers that got closed before adding them to the set.
     ///
     /// These need to report a "closed" event on the next `select()` call.
@@ -1510,6 +1525,7 @@ impl OsIpcReceiverSet {
                 incrementor: 0..,
                 iocp: WinHandle::new(iocp),
                 readers: vec![],
+                unread: vec![],
                 closed_readers: vec![],
             })
         }
@@ -1529,7 +1545,11 @@ impl OsIpcReceiverSet {
                     reader.get_raw_handle(),
                     entry_id
                 );
-                self.readers.push(reader);
+                if reader.r#async.is_some() {
+                    self.readers.push(reader);
+                } else {
+                    self.unread.push(reader);
+                }
             },
             Err(WinIpcError::ChannelClosed) => {
                 // If the sender has already been closed, we need to stash this information,
@@ -1640,9 +1660,21 @@ impl OsIpcReceiverSet {
         }
     }
 
+    /// The next reader to look at: one that was added with bytes in its buffer, or else the one
+    /// whose read ends next.
+    fn next_reader(
+        &mut self,
+        wait: u32,
+    ) -> Result<(MessageReader, Result<(), WinIpcError>), WinError> {
+        match self.unread.pop() {
+            Some(reader) => Ok((reader, Ok(()))),
+            None => self.fetch_iocp_result(wait),
+        }
+    }
+
     pub fn select(&mut self) -> Result<Vec<OsIpcSelectionResult>, WinIpcError> {
         assert!(
-            self.readers.len() + self.closed_readers.len() > 0,
+            self.readers.len() + self.unread.len() + self.closed_readers.len() > 0,
             "selecting with no objects?"
         );
         win32_trace!(
@@ -1665,7 +1697,7 @@ impl OsIpcReceiverSet {
         // Do this in a loop, because we may need to dequeue multiple packets to
         // read a complete message.
         while selection_results.is_empty() {
-            let (mut reader, result) = self.fetch_iocp_result(INFINITE)?;
+            let (mut reader, result) = self.next_reader(INFINITE)?;
 
             let mut closed = match result {
                 Ok(()) => false,
@@ -1764,7 +1796,7 @@ impl OsIpcReceiverSet {
         &mut self,
         wait: u32,
     ) -> Result<Vec<OsIpcSelectionResult>, OsTrySelectError> {
-        if self.readers.is_empty() && self.closed_readers.is_empty() {
+        if self.readers.is_empty() && self.unread.is_empty() && self.closed_readers.is_empty() {
             thread::sleep(Duration::from_millis(wait as u64));
             // The set is still empty since the current method is &mut self amd receivers
             // does not have interior mutability.
@@ -1794,7 +1826,7 @@ impl OsIpcReceiverSet {
         // Do this in a loop, because we may need to dequeue multiple packets to
         // read a complete message.
         while selection_results.is_empty() {
-            let r = self.fetch_iocp_result(wait);
+            let r = self.next_reader(wait);
             let (mut reader, result) = if let Err(winerr) = r {
                 // If operation timed out, return empty vector of results.
                 // Note: sometimes fetch_iocp_result returns a timeout error prematurely.
