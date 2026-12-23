@@ -8,7 +8,8 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
-// `large-send`, `receiver-set-drop`, `read-event`, `receiver-refused` and `transit-bound`.
+// `large-send`, `receiver-set-drop`, `read-event`, `receiver-refused`, `transit-bound` and
+// `packet-is-a-hint`.
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use postcard;
@@ -18,6 +19,7 @@ use thiserror::Error;
 use std::{
     cell::RefCell,
     cmp::PartialEq,
+    collections::VecDeque,
     convert::TryInto,
     env,
     ffi::CString,
@@ -28,7 +30,7 @@ use std::{
     ptr, slice,
     sync::LazyLock,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 use windows::{
@@ -134,6 +136,17 @@ const MAX_FRAGMENT_SIZE: usize = 64 * 1024;
 
 /// Size of the pipe's write buffer, with excess room for the header.
 const PIPE_BUFFER_SIZE: usize = MAX_FRAGMENT_SIZE + 4 * 1024;
+
+/// How long over its time a set goes on taking completion packets that tell of none of its reads,
+/// to find one behind them that does (topic `packet-is-a-hint`).
+const TIME_FOR_OTHER_PACKETS: Duration = Duration::from_millis(10);
+
+/// How long a set that is dropped waits for its cancelled reads to end. They end at once; this
+/// is only so that nothing can make it wait for ever (topic `packet-is-a-hint`).
+const TIME_TO_CANCEL: Duration = Duration::from_secs(2);
+
+/// How often, in milliseconds, a set that is dropped looks at its reads if no packet comes.
+const LOOK_AGAIN: u32 = 10;
 
 pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), WinError> {
     if let Some(ends) = broker::channel_from_the_first_process(false) {
@@ -644,7 +657,7 @@ impl MessageReader {
     ///
     /// A caller that wants to ensure the operation is really done,
     /// will need to wait using `fetch_async_result()`.
-    /// (Or `fetch_iocp_result()` for readers in a set.)
+    /// (Or ask with `conclude_ended_read()` for readers in a set.)
     ///
     /// That holds as well if the kernel says that no operation was outstanding any more:
     /// the read has ended then, and what it brought is still to be fetched.
@@ -775,10 +788,9 @@ impl MessageReader {
                 // `ReadFile` would return `false`, and the error code
                 // would be `ERROR_IO_PENDING`.  But in some situations,
                 // `ReadFile` can complete synchronously (returns `true`).
-                // Even if it does, a notification that the IO completed
-                // is still sent to the IO completion port that this
-                // handle is part of, meaning that we don't have to do any
-                // special handling for sync-completed operations.
+                // Its result is then fetched like any other. In a set, no
+                // completion packet need come for it: see
+                // `start_read_in_set()`.
                 Ok(_) => Ok(()),
                 Err(err) => {
                     if err == ERROR_IO_PENDING.to_hresult() {
@@ -803,7 +815,40 @@ impl MessageReader {
         }
     }
 
-    /// Called when we receive an IO Completion Packet for this handle.
+    /// `start_read()` for a reader in a set.
+    ///
+    /// A read that has ended by now is concluded here, because no completion packet need come for
+    /// it. `async` is `None` then, and what the read brought is in `read_buf`. A packet that does
+    /// come for it later finds no read that has ended, and changes nothing (topic
+    /// `packet-is-a-hint`).
+    fn start_read_in_set(&mut self) -> Result<(), WinIpcError> {
+        self.start_read()?;
+        self.conclude_ended_read().unwrap_or(Ok(()))
+    }
+
+    /// Conclude the read in flight if it has ended; `None` if it has not. This never waits.
+    ///
+    /// Only the `OVERLAPPED` of the read itself can say so: the kernel writes the final status
+    /// into it when it is done with the memory of the read. That a completion packet has come
+    /// does not say it (topic `packet-is-a-hint`).
+    fn conclude_ended_read(&mut self) -> Option<Result<(), WinIpcError>> {
+        unsafe {
+            let async_data = self.r#async.as_ref()?.alias();
+            let mut nbytes: u32 = 0;
+            let io_result = GetOverlappedResult(
+                async_data.handle.as_raw(),
+                &***async_data.ov,
+                &mut nbytes,
+                false,
+            );
+            match io_result {
+                Err(err) if err.code() == ERROR_IO_INCOMPLETE.to_hresult() => None,
+                io_result => Some(self.notify_completion(io_result)),
+            }
+        }
+    }
+
+    /// Called when the read in flight has ended.
     ///
     /// During its course, this method moves `async.buf` back into `read_buf`,
     /// thus making it accessible from normal code again;
@@ -817,7 +862,7 @@ impl MessageReader {
     ///
     /// Also, this method relies on `async` actually having valid data,
     /// i.e. nothing should modify its constituent fields
-    /// between receiving the completion notification from the kernel
+    /// between learning from the kernel that the read has ended
     /// and invoking this method.
     unsafe fn notify_completion(
         &mut self,
@@ -1056,7 +1101,7 @@ impl MessageReader {
         // The readers in the IOCP need to have async reads in flight,
         // so they can actually get completion events --
         // otherwise, a subsequent `select()` call would just hang indefinitely.
-        self.start_read()
+        self.start_read_in_set()
     }
 
     /// Specialized read for out-of-band data ports.
@@ -1529,14 +1574,20 @@ pub struct OsIpcReceiverSet {
     /// The IOCP that we select on.
     iocp: WinHandle,
 
-    /// The set of receivers, stored as MessageReaders.
+    /// The set of receivers, stored as MessageReaders. Each has a read in flight.
     readers: Vec<MessageReader>,
 
-    /// Readers that had bytes in their buffer when they were added, and have no read in flight.
+    /// Readers that have no read in flight: they had bytes in their buffer when they were added,
+    /// or their last read ended as soon as it began.
     ///
-    /// No completion packet will tell of those bytes, so the next `select()` calls look at these
-    /// readers first (topic `receiver-set-drop`).
-    unread: Vec<MessageReader>,
+    /// No completion packet need tell of those bytes, so the next `select()` calls look at these
+    /// readers without one (topics `receiver-set-drop` and `packet-is-a-hint`).
+    unread: VecDeque<MessageReader>,
+
+    /// Whether the last turn was that of a read that ended in the IOCP, and not of `unread`.
+    ///
+    /// The two take turns, so that a busy channel in one does not keep the other waiting.
+    iocp_had_its_turn: bool,
 
     /// Readers that got closed before adding them to the set, or that the set refused.
     ///
@@ -1557,11 +1608,22 @@ impl Drop for OsIpcReceiverSet {
 
         // Wait for any reads still in flight to complete,
         // thus freeing the associated async data.
-        self.readers.retain(|r| r.r#async.is_some());
-        while !self.readers.is_empty() {
-            // We unwrap the outer result (can't deal with the IOCP call failing here),
-            // but don't care about the actual results of the completed read operations.
-            let _ = self.fetch_iocp_result(INFINITE).unwrap();
+        //
+        // Whether a read has ended is asked of the read itself. A packet, whatever it tells of,
+        // is only a reason to look again, and so is its absence (topic `packet-is-a-hint`).
+        let started = Instant::now();
+        loop {
+            self.readers
+                .retain_mut(|reader| reader.conclude_ended_read().is_none());
+            if self.readers.is_empty() {
+                break;
+            }
+            if started.elapsed() > TIME_TO_CANCEL {
+                // The kernel may still write to the memory of these reads, so it is never freed.
+                self.readers.drain(..).for_each(mem::forget);
+                break;
+            }
+            let _ = self.next_packet(LOOK_AGAIN);
         }
     }
 }
@@ -1575,7 +1637,8 @@ impl OsIpcReceiverSet {
                 incrementor: 0..,
                 iocp: WinHandle::new(iocp),
                 readers: vec![],
-                unread: vec![],
+                unread: VecDeque::new(),
+                iocp_had_its_turn: false,
                 closed_readers: vec![],
             })
         }
@@ -1618,11 +1681,7 @@ impl OsIpcReceiverSet {
                     reader.get_raw_handle(),
                     entry_id
                 );
-                if reader.r#async.is_some() {
-                    self.readers.push(reader.take());
-                } else {
-                    self.unread.push(reader.take());
-                }
+                self.keep(reader.take());
             },
             Err(WinIpcError::ChannelClosed) => {
                 // If the sender has already been closed, we need to stash this information,
@@ -1641,6 +1700,16 @@ impl OsIpcReceiverSet {
         Ok(())
     }
 
+    /// Put a reader of the set where it belongs: with the others whose read is in flight, or, if
+    /// it has none, with those that are looked at without a completion packet.
+    fn keep(&mut self, reader: MessageReader) {
+        if reader.r#async.is_some() {
+            self.readers.push(reader);
+        } else {
+            self.unread.push_back(reader);
+        }
+    }
+
     /// Conclude an async read operation on any of the receivers in the set.
     ///
     /// This fetches a completion event from the set's IOCP;
@@ -1648,6 +1717,10 @@ impl OsIpcReceiverSet {
     /// removes it from the list of active readers
     /// (since no operation is in flight on this reader at this point);
     /// and notifies the reader of the completion event.
+    ///
+    /// An event that tells of no read of the set that has ended is passed over,
+    /// and the wait goes on for the time that is left
+    /// (topic `packet-is-a-hint`).
     ///
     /// If the IOCP call is successful, this returns the respective reader,
     /// along with an inner status describing the type of event received.
@@ -1665,6 +1738,58 @@ impl OsIpcReceiverSet {
         &mut self,
         wait: u32,
     ) -> Result<(MessageReader, Result<(), WinIpcError>), WinError> {
+        let started = Instant::now();
+        loop {
+            let left = if wait == INFINITE {
+                INFINITE
+            } else {
+                let passed = started.elapsed().as_millis().try_into();
+                wait.saturating_sub(passed.unwrap_or(u32::MAX))
+            };
+            let (completion_key, ov_ptr) = self.next_packet(left)?;
+            if let Some(ended) = self.take_ended_reader(completion_key, ov_ptr) {
+                return Ok(ended);
+            }
+            let longest = Duration::from_millis(wait.into()) + TIME_FOR_OTHER_PACKETS;
+            if wait != INFINITE && started.elapsed() > longest {
+                return Err(HRESULT::from_win32(WAIT_TIMEOUT.0).into());
+            }
+        }
+    }
+
+    /// Take the reader out of the set that a completion packet points to, and conclude its read.
+    /// `None`, and nothing changes, if there is no such reader or its read has not ended.
+    fn take_ended_reader(
+        &mut self,
+        completion_key: usize,
+        ov_ptr: *mut OVERLAPPED,
+    ) -> Option<(MessageReader, Result<(), WinIpcError>)> {
+        // Find the matching receiver
+        let reader_index = self.readers.iter().position(|reader| {
+            reader.r#async.as_ref().is_some_and(|cell| {
+                let async_data = unsafe { cell.alias() };
+                async_data.handle.as_raw().0 as usize == completion_key
+                    && ptr::eq(&***async_data.ov, ov_ptr)
+            })
+        })?;
+
+        // The packet is only a hint. What counts is what the read itself says.
+        let result = self.readers[reader_index].conclude_ended_read()?;
+
+        // Remove the entry from the set for now -- we will re-add it later,
+        // if we can successfully initiate another async read operation.
+        let reader = self.readers.swap_remove(reader_index);
+        win32_trace!(
+            "[# {:?}] result for receiver {:?}",
+            self.iocp.as_raw(),
+            reader.get_raw_handle()
+        );
+        Some((reader, result))
+    }
+
+    /// Take the next completion packet, whatever it tells of: its key, and the address of the
+    /// `OVERLAPPED` that it names. An error is one of the wait.
+    fn next_packet(&self, wait: u32) -> Result<(usize, *mut OVERLAPPED), WinError> {
         unsafe {
             let mut nbytes: u32 = 0;
             let mut completion_key = 0;
@@ -1686,60 +1811,33 @@ impl OsIpcReceiverSet {
                 nbytes,
                 completion_key
             );
-            let io_result = if let Err(err) = result {
-                // If the OVERLAPPED result is NULL, then the
+            if let Err(err) = result {
+                // If there is neither a key nor an OVERLAPPED, then the
                 // function call itself failed or timed out.
-                // Otherwise, the async IO operation failed, and
-                // we want to hand the error to notify_completion below.
-                if ov_ptr.is_null() {
+                // Otherwise the packet is that of an operation that failed.
+                if ov_ptr.is_null() && completion_key == 0 {
                     return Err(err);
                 }
-
-                Err(err)
-            } else {
-                Ok(())
-            };
-
-            assert!(!ov_ptr.is_null());
-            assert!(completion_key != 0);
-
-            // Find the matching receiver
-            let (reader_index, _) = self
-                .readers
-                .iter()
-                .enumerate()
-                .find(|(_, reader)| {
-                    let raw_handle = reader.r#async.as_ref().unwrap().alias().handle.as_raw();
-                    raw_handle.0 as usize == completion_key
-                })
-                .expect(
-                    "Windows IPC ReceiverSet got notification for a receiver it doesn't know about",
-                );
-
-            // Remove the entry from the set for now -- we will re-add it later,
-            // if we can successfully initiate another async read operation.
-            let mut reader = self.readers.swap_remove(reader_index);
-
-            win32_trace!(
-                "[# {:?}] result for receiver {:?}",
-                self.iocp.as_raw(),
-                reader.get_raw_handle()
-            );
-
-            // tell it about the completed IO op
-            let result = reader.notify_completion(io_result);
-
-            Ok((reader, result))
+            }
+            Ok((completion_key, ov_ptr))
         }
     }
 
-    /// The next reader to look at: one that was added with bytes in its buffer, or else the one
-    /// whose read ends next.
+    /// The next reader to look at: one that has bytes in its buffer already, or the one whose
+    /// read ends next. If there are both, they take turns.
     fn next_reader(
         &mut self,
         wait: u32,
     ) -> Result<(MessageReader, Result<(), WinIpcError>), WinError> {
-        match self.unread.pop() {
+        if !self.unread.is_empty() {
+            self.iocp_had_its_turn = !self.iocp_had_its_turn;
+            if self.iocp_had_its_turn {
+                if let Ok(ended) = self.fetch_iocp_result(0) {
+                    return Ok(ended);
+                }
+            }
+        }
+        match self.unread.pop_front() {
             Some(reader) => Ok((reader, Ok(()))),
             None => self.fetch_iocp_result(wait),
         }
@@ -1827,14 +1925,14 @@ impl OsIpcReceiverSet {
                 // Now that we are done frobbing the buffer,
                 // we can safely initiate the next async read operation.
                 closed = closed
-                    || match reader.start_read() {
+                    || match reader.start_read_in_set() {
                         Ok(()) => {
                             // We just successfully reinstated it as an active reader --
                             // so add it back to the list.
                             //
                             // Note: `take()` is a workaround for the compiler not seeing
                             // that we won't actually be using it anymore after this...
-                            self.readers.push(reader.take());
+                            self.keep(reader.take());
                             false
                         },
                         Err(WinIpcError::ChannelClosed) => true,
@@ -1978,14 +2076,14 @@ impl OsIpcReceiverSet {
                 // Now that we are done frobbing the buffer,
                 // we can safely initiate the next async read operation.
                 closed = closed
-                    || match reader.start_read() {
+                    || match reader.start_read_in_set() {
                         Ok(()) => {
                             // We just successfully reinstated it as an active reader --
                             // so add it back to the list.
                             //
                             // Note: `take()` is a workaround for the compiler not seeing
                             // that we won't actually be using it anymore after this...
-                            self.readers.push(reader.take());
+                            self.keep(reader.take());
                             false
                         },
                         Err(WinIpcError::ChannelClosed) => true,

@@ -1377,5 +1377,8 @@ fn a_receiver_in_a_set_whose_next_message_is_too_long_ends_alone() {
 #[path = "large_send_tests.rs"]
 mod large_send;
 
+#[path = "set_packet_tests.rs"]
+mod set_packets;
+
 #[path = "to_child_tests.rs"]
 mod to_child;
