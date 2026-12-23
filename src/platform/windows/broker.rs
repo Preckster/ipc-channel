@@ -57,8 +57,9 @@
 //!   process that had made the pipe.) A message that could not be sent is not one of these: its
 //!   sender takes its handles back, and so does the sender of a large message that finds its
 //!   receiver gone while it waits (see `large_send`).
-//! * The first process does not look at what kind of object a child deposits, nor count how many
-//!   it holds for a child.
+//! * The first process does not look at what kind of object a child deposits. It does count
+//!   them: it holds at most [`MOST_IN_TRANSIT_FOR_A_CHILD`] at once that one child has deposited
+//!   and nobody has redeemed, and a deposit that would pass that is refused whole.
 //! * Two processes that are not a first process and its child cannot pass handles to each other:
 //!   the tickets of one mean nothing to the other, and the receiver gets an error.
 //! * Nothing limits how many channels a child asks for, beyond how many it may ask for at once.
@@ -73,16 +74,16 @@ use std::mem;
 use std::os::windows::io::{
     AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle,
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread;
 
 use uuid::Uuid;
 use windows::core::{Error as WinError, PCSTR};
 use windows::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, ERROR_BAD_LENGTH,
-    ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_NOT_FOUND, HANDLE,
-    INVALID_HANDLE_VALUE, WIN32_ERROR,
+    ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA,
+    ERROR_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileA, GetFileType, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
@@ -127,8 +128,50 @@ impl Transfer<'_> {
     }
 }
 
+/// The most handles that the first process holds at once that one child has deposited and nobody
+/// has redeemed. Beyond it a deposit of the child is refused with `ERROR_NOT_ENOUGH_QUOTA`, so
+/// the `send` that made it fails in the child, and nothing of it is kept.
+///
+/// A handle is in the table from before its message is written until the message is read, so a
+/// receiver that takes one message at a time does not bound them, as it does where a handle that
+/// has not been read is the kernel's: a child could fill the pipes with messages, or deposit and
+/// send nothing. The bound is as large as one message may need ([`MAX_HANDLES`]). A handle whose
+/// message is lost, because its receiver ended without reading it, counts for as long as it
+/// stays in the table.
+pub const MOST_IN_TRANSIT_FOR_A_CHILD: usize = MAX_HANDLES;
+
+/// The place of one handle among those that a child may have in the table, given back when this
+/// is dropped.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `count` places for a child that has `taken` of them, or an error if it may not have so many.
+/// Only the thread that serves the child takes places for it, so none are taken in between.
+fn take_places(taken: &Arc<AtomicUsize>, count: usize) -> Result<Vec<Place>, WinError> {
+    if taken.load(Ordering::SeqCst).saturating_add(count) > MOST_IN_TRANSIT_FOR_A_CHILD {
+        return Err(error(
+            ERROR_NOT_ENOUGH_QUOTA,
+            "the child has too many handles on their way",
+        ));
+    }
+    taken.fetch_add(count, Ordering::SeqCst);
+    Ok((0..count).map(|_| Place(Arc::clone(taken))).collect())
+}
+
+/// A handle in the table, and its place if a child deposited it.
+struct Deposited {
+    handle: WinHandle,
+    /// Held only to be dropped with the entry.
+    _place: Option<Place>,
+}
+
 /// The handles that the first process holds for messages that are on their way.
-static TABLE: LazyLock<Mutex<HashMap<Ticket, WinHandle>>> =
+static TABLE: LazyLock<Mutex<HashMap<Ticket, Deposited>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Set once this process has put a handle into its own table, which only a first process does.
@@ -236,18 +279,21 @@ pub(super) fn deposit(transfers: Vec<Transfer<'_>>) -> Result<Vec<Ticket>, WinEr
             Transfer::Copy(handle) => dup_handle(handle)?,
         });
     }
-    Ok(deposit_in_table(handles))
+    let deposited = handles.into_iter().map(|handle| Deposited {
+        handle,
+        _place: None,
+    });
+    Ok(deposit_in_table(deposited))
 }
 
-fn deposit_in_table(handles: Vec<WinHandle>) -> Vec<Ticket> {
+fn deposit_in_table(deposited: impl Iterator<Item = Deposited>) -> Vec<Ticket> {
     let mut table = TABLE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    handles
-        .into_iter()
-        .map(|handle| {
+    deposited
+        .map(|entry| {
             let ticket = new_ticket();
-            table.insert(ticket, handle);
+            table.insert(ticket, entry);
             ticket
         })
         .collect()
@@ -263,7 +309,7 @@ fn take_from_table(tickets: &[Ticket]) -> Result<Vec<WinHandle>, WinError> {
     let mut handles = Vec::with_capacity(tickets.len());
     for ticket in tickets {
         match table.remove(ticket) {
-            Some(handle) => handles.push(handle),
+            Some(deposited) => handles.push(deposited.handle),
             None => {
                 return Err(error(
                     ERROR_NOT_FOUND,
@@ -500,8 +546,9 @@ impl ChildLink {
 /// Answer a child's requests until its control pipe breaks, which is when the child has ended,
 /// or until it sends something that is not a request.
 fn serve_child(pipe: &WinHandle, process: &WinHandle) {
+    let in_transit = Arc::new(AtomicUsize::new(0));
     while let Ok(request) = read_frame(pipe) {
-        let Some(answer) = answer_request(&request, process) else {
+        let Some(answer) = answer_request(&request, process, &in_transit) else {
             break;
         };
         if write_frame(pipe, &answer).is_err() {
@@ -511,7 +558,11 @@ fn serve_child(pipe: &WinHandle, process: &WinHandle) {
 }
 
 /// The answer to one request of a child, or `None` if it was not a request.
-fn answer_request(request: &[u8], process: &WinHandle) -> Option<Vec<u8>> {
+fn answer_request(
+    request: &[u8],
+    process: &WinHandle,
+    in_transit: &Arc<AtomicUsize>,
+) -> Option<Vec<u8>> {
     if request.len() < 5 {
         return None;
     }
@@ -523,7 +574,8 @@ fn answer_request(request: &[u8], process: &WinHandle) -> Option<Vec<u8>> {
                 .chunks_exact(8)
                 .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
                 .collect();
-            deposit_for_child(&numbers, process).map(|tickets| tickets.as_flattened().to_vec())
+            deposit_for_child(&numbers, process, in_transit)
+                .map(|tickets| tickets.as_flattened().to_vec())
         },
         OP_REDEEM if items.len() == count * mem::size_of::<Ticket>() => {
             let tickets: Vec<Ticket> = items
@@ -570,8 +622,14 @@ fn answer_request(request: &[u8], process: &WinHandle) -> Option<Vec<u8>> {
 }
 
 /// Copy the handles that a child named out of it and into the table. The child keeps its own
-/// and closes those that are to move.
-fn deposit_for_child(numbers: &[u64], process: &WinHandle) -> Result<Vec<Ticket>, WinError> {
+/// and closes those that are to move. `in_transit` counts what the child has in the table.
+fn deposit_for_child(
+    numbers: &[u64],
+    process: &WinHandle,
+    in_transit: &Arc<AtomicUsize>,
+) -> Result<Vec<Ticket>, WinError> {
+    // Before anything is copied, so that a refused deposit costs the first process nothing.
+    let places = take_places(in_transit, numbers.len())?;
     let mut handles = Vec::with_capacity(numbers.len());
     for &number in numbers {
         if number == NO_HANDLE {
@@ -595,7 +653,14 @@ fn deposit_for_child(numbers: &[u64], process: &WinHandle) -> Result<Vec<Ticket>
         }?;
         handles.push(WinHandle::new(copy));
     }
-    Ok(deposit_in_table(handles))
+    let deposited = handles
+        .into_iter()
+        .zip(places)
+        .map(|(handle, place)| Deposited {
+            handle,
+            _place: Some(place),
+        });
+    Ok(deposit_in_table(deposited))
 }
 
 /// Move the handles of `tickets` out of the table and into a child, and say what their numbers

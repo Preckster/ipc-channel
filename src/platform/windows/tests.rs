@@ -20,9 +20,10 @@ use std::thread;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    CloseHandle, CompareObjectHandles, ERROR_INVALID_HANDLE, ERROR_NOT_FOUND, HANDLE,
+    CloseHandle, CompareObjectHandles, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA,
+    ERROR_NOT_FOUND, HANDLE,
 };
-use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess};
+use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess, GetProcessHandleCount};
 
 use super::broker::testing::{duplicate_child_end, Client};
 use super::broker::{self, ChildLink, Ticket, Transfer};
@@ -191,6 +192,69 @@ fn the_first_process_refuses_numbers_that_are_not_handles() {
     // The child is still served.
     let tickets = child.deposit(&[number_of(&event)]).unwrap();
     assert_eq!(broker::redeem(&tickets).unwrap().len(), 1);
+}
+
+/// How many handles this process has open.
+fn open_handles() -> usize {
+    let mut count = 0;
+    unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.expect("a count");
+    count as usize
+}
+
+#[test]
+fn a_child_has_only_so_many_handles_in_transit() {
+    // The other tests of this program run at the same time and open handles of their own: far
+    // fewer than this.
+    const OTHERS: usize = 1000;
+    const MOST: usize = broker::MOST_IN_TRANSIT_FOR_A_CHILD;
+    let mut child = link_to_this_process();
+    let mut other_child = link_to_this_process();
+    let event = new_event();
+    let before = open_handles();
+
+    // A child that deposits and sends nothing: four times what it may have, 256 at a time.
+    let mut held: Vec<Ticket> = Vec::new();
+    let mut refused = 0;
+    for _ in 0..4 * MOST / 256 {
+        match child.deposit(&[number_of(&event); 256]) {
+            Ok(tickets) => held.extend(tickets),
+            Err(error) => {
+                assert_eq!(error.code(), ERROR_NOT_ENOUGH_QUOTA.to_hresult());
+                refused += 1;
+            },
+        }
+    }
+    let peak = open_handles();
+    println!(
+        "a child that deposits {} handles: {} held, {refused} deposits refused; the first \
+         process had {before} handles open before and {peak} after",
+        4 * MOST,
+        held.len()
+    );
+    assert_eq!(held.len(), MOST);
+    assert!(peak <= before + MOST + OTHERS, "{before} before, {peak} after");
+
+    // The bound is the child's own: another child is served.
+    let tickets = other_child.deposit(&[number_of(&event)]).unwrap();
+    assert_eq!(broker::redeem(&tickets).unwrap().len(), 1);
+
+    // A handle that is redeemed, by whomever, makes room for one more and no more than one. A
+    // deposit that does not fit is refused whole.
+    drop(broker::redeem(&held[..1]).unwrap());
+    assert!(child.deposit(&[number_of(&event); 2]).is_err());
+    held[0] = child.deposit(&[number_of(&event)]).unwrap()[0];
+    assert!(child.deposit(&[number_of(&event)]).is_err());
+
+    // A deposit that fails for another reason gives its places back.
+    drop(broker::redeem(&held[..2]).unwrap());
+    assert!(child.deposit(&[number_of(&event), 0]).is_err());
+    let again = child.deposit(&[number_of(&event); 2]).unwrap();
+    held[..2].copy_from_slice(&again);
+
+    // With all of them redeemed, a message may bring as many again.
+    drop(broker::redeem(&held).unwrap());
+    let all = child.deposit(&vec![number_of(&event); MOST]).unwrap();
+    drop(broker::redeem(&all).unwrap());
 }
 
 #[test]
