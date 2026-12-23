@@ -8,7 +8,8 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
-// `large-send`, `receiver-set-drop`, `read-event`, `receiver-refused` and `transit-bound`.
+// `large-send`, `receiver-set-drop`, `read-event`, `receiver-refused`, `transit-bound` and
+// `read-no-packet`.
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use postcard;
