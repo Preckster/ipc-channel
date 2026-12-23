@@ -63,17 +63,15 @@ impl RouterProxy {
         let (ready_sender, ready_receiver) = crossbeam_channel::bounded(1);
         let handle = thread::Builder::new()
             .name("router-proxy".to_string())
-            .spawn(
-                move || match Router::new(msg_receiver, wakeup_receiver) {
-                    Ok(mut router) => {
-                        let _ = ready_sender.send(Ok(()));
-                        router.run();
-                    },
-                    Err(error) => {
-                        let _ = ready_sender.send(Err(error));
-                    },
+            .spawn(move || match Router::new(msg_receiver, wakeup_receiver) {
+                Ok(mut router) => {
+                    let _ = ready_sender.send(Ok(()));
+                    router.run();
                 },
-            )?;
+                Err(error) => {
+                    let _ = ready_sender.send(Err(error));
+                },
+            })?;
         ready_receiver.recv().map_err(io::Error::other)??;
         Ok(RouterProxy {
             comm: Mutex::new(RouterProxyComm {
