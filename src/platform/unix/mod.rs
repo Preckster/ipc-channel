@@ -52,6 +52,8 @@ mod sealed;
 #[cfg(all(test, target_os = "linux"))]
 mod signal_tests;
 #[cfg(all(test, target_os = "linux"))]
+mod turn_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod untrusted_tests;
 
 use self::partial::{Partial, Unfinished};
@@ -152,6 +154,8 @@ struct PollEntry {
     group: Group,
     /// The message of this channel that has not all arrived yet.
     unfinished: Option<Box<Unfinished>>,
+    /// What the channel has given in its latest share of a turn.
+    taken: partial::Taken,
 }
 
 #[derive(Debug)]
@@ -535,6 +539,14 @@ pub struct OsIpcReceiverSet {
     /// The channels that are not read while their group has as many unfinished messages as
     /// it may, in the order in which they were to be read.
     held: Vec<Token>,
+    /// The channels that still had something when their turn ended (topic `fair-turn`).
+    left: Vec<Token>,
+    /// The number of the running share of a turn, to count what a channel has given in it.
+    share: u64,
+    /// `MOST_MESSAGES_IN_A_SHARE`, but for a test.
+    share_messages: usize,
+    /// `MOST_BYTES_IN_A_SHARE`, but for a test.
+    share_bytes: usize,
     /// Whether there is something to read of which no event will tell.
     more: bool,
     stall_limit: Option<Duration>,
@@ -565,6 +577,10 @@ impl OsIpcReceiverSet {
             events: Events::with_capacity(10),
             waiting: Vec::new(),
             held: Vec::new(),
+            left: Vec::new(),
+            share: 0,
+            share_messages: partial::MOST_MESSAGES_IN_A_SHARE,
+            share_bytes: partial::MOST_BYTES_IN_A_SHARE,
             more: false,
             stall_limit: stall_limit(),
             most_at_first: partial::MOST_AT_FIRST,
@@ -590,6 +606,7 @@ impl OsIpcReceiverSet {
             fd,
             group,
             unfinished: None,
+            taken: partial::Taken::default(),
         };
         self.poll
             .registry()

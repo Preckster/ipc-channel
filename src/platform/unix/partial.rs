@@ -9,6 +9,9 @@
 //! A message of several fragments as far as it has arrived, and what a receiver set does with
 //! one: it keeps it with its channel, reads the other channels meanwhile, and drops it when its
 //! sender leaves it standing. Topic `unfinished-message`.
+//!
+//! The turns of a set are here too: how much it takes from one channel before it goes on to the
+//! next. Topic `fair-turn`.
 
 use super::*;
 use crate::platform::unfinished::{over_the_bounds, Stall, MOST_IN_A_SET, MOST_OF_A_GROUP};
@@ -18,6 +21,23 @@ use std::io::Write;
 /// The most bytes that a set reads of a message whose first fragment it has just taken, before
 /// it looks at anything else.
 pub(super) const MOST_AT_FIRST: usize = 4 << 20;
+
+/// The most messages, and the most bytes of them, that a set takes from one channel in one share
+/// of a turn. A message of several fragments counts in the share in which it ends. A channel has
+/// two shares in a turn at most; what is left comes in the next turn (topic `fair-turn`).
+///
+/// Each is more than a full socket buffer of the default size holds (some hundred of the smallest
+/// packets, and about 400 KiB), so what a sender had sent is taken in one share: see `catch_up`.
+pub(super) const MOST_MESSAGES_IN_A_SHARE: usize = 1024;
+pub(super) const MOST_BYTES_IN_A_SHARE: usize = 1 << 20;
+
+/// What a channel has given in the share with the number `share`.
+#[derive(Default)]
+pub(super) struct Taken {
+    share: u64,
+    messages: usize,
+    bytes: usize,
+}
 
 /// The most dropped messages of a set that are written to standard error: the lines must not
 /// fill a pipe by themselves.
@@ -130,6 +150,8 @@ pub(super) struct Unfinished {
     pub(super) stall: Stall,
     /// Whether the poll watches its channel.
     watched: bool,
+    /// The number of the latest share in which it was read, and the bytes read in that share.
+    read: (u64, usize),
 }
 
 /// What a set has still to do in its turn.
@@ -149,6 +171,15 @@ struct Turn {
     /// else: what waited behind that message was sent before what the set holds now.
     freed: Vec<Token>,
     work: VecDeque<Work>,
+    /// The channels that have used up a share, each with the place in `results` after what it
+    /// gave.
+    full: Vec<(Token, usize)>,
+}
+
+fn channel_of(result: &OsIpcSelectionResult) -> u64 {
+    match *result {
+        OsIpcSelectionResult::DataReceived(id, _) | OsIpcSelectionResult::ChannelClosed(id) => id,
+    }
 }
 
 impl Turn {
@@ -184,11 +215,15 @@ impl OsIpcReceiverSet {
         self.more = false;
         // The unfinished messages first: one whose `send` has returned is then complete before
         // anything is read that was sent after it.
+        self.share += 1;
         self.read_unfinished(&mut turn);
         self.read_what_can_go_on(&mut turn);
+        // What was left over is older than what the events tell of.
+        turn.work.extend(self.left.drain(..).map(Work::Read));
         turn.work
             .extend(self.events.iter().map(|event| Work::Read(event.token())));
         self.work_off(&mut turn);
+        self.catch_up(&mut turn);
         // Only now, after everything has been read, is a message known to stand still.
         let now = Instant::now();
         let limit = self.stall_limit;
@@ -204,6 +239,9 @@ impl OsIpcReceiverSet {
         }
         self.read_what_can_go_on(&mut turn);
         self.work_off(&mut turn);
+        // No new event need tell of what these still have.
+        self.left = turn.full.into_iter().map(|(token, _)| token).collect();
+        self.more |= !self.left.is_empty();
         turn.results
     }
 
@@ -231,6 +269,52 @@ impl OsIpcReceiverSet {
             >= MOST_OF_A_GROUP
     }
 
+    /// A second share for each channel that used up its first. What it gives goes to where the
+    /// channel's first share ended, so before what was taken from the channels after it: what
+    /// waited in the channel while they were read is not reported after them. That is no order
+    /// between channels: the share can also hold what was sent after theirs, and it can keep
+    /// back what waits in another full channel.
+    ///
+    /// A second share can give something of another channel too: its unfinished message ends.
+    /// It stays before what was read after it, but never before what its own channel gave
+    /// earlier: all up to that goes first.
+    fn catch_up(&mut self, turn: &mut Turn) {
+        if turn.full.is_empty() {
+            return;
+        }
+        self.share += 1;
+        let full = std::mem::take(&mut turn.full);
+        let first = std::mem::take(&mut turn.results);
+        // The place in `first` after the last result of each channel.
+        let ends: std::collections::HashMap<u64, usize> = first
+            .iter()
+            .enumerate()
+            .map(|(place, result)| (channel_of(result), place + 1))
+            .collect();
+        let mut results = Vec::with_capacity(first.len());
+        let mut first = first.into_iter();
+        let mut moved = 0;
+        let mut move_up_to = |results: &mut Vec<_>, end: usize| {
+            if end > moved {
+                results.extend(first.by_ref().take(end - moved));
+                moved = end;
+            }
+        };
+        for (token, place) in full {
+            move_up_to(&mut results, place);
+            turn.work.push_back(Work::Read(token));
+            self.work_off(turn);
+            for result in turn.results.drain(..) {
+                if let Some(&end) = ends.get(&channel_of(&result)) {
+                    move_up_to(&mut results, end);
+                }
+                results.push(result);
+            }
+        }
+        move_up_to(&mut results, usize::MAX);
+        turn.results = results;
+    }
+
     fn work_off(&mut self, turn: &mut Turn) {
         while let Some(work) = turn.work.pop_front() {
             match work {
@@ -253,14 +337,28 @@ impl OsIpcReceiverSet {
 
     /// Read the unfinished message of `token` until nothing is there, it has ended, or `most`
     /// bytes have been read. Gives the message if it has ended.
+    ///
+    /// A share reads `most_at_first` bytes of a message and no more, while over `share_bytes`
+    /// of it are still to come: such a message's `send` cannot have returned, as a socket
+    /// buffer of the default size holds less, so nothing sent after it has to wait for it.
     fn advance(&mut self, token: Token, most: usize, turn: &mut Turn) -> Option<IpcMessage> {
+        let (share, budget, margin) = (self.share, self.most_at_first, self.share_bytes);
         let unfinished = self
             .pollfds
             .get_mut(&token)
             .and_then(|entry| entry.unfinished.as_mut())?;
         let start = unfinished.partial.buffer.len();
+        if unfinished.read.0 != share {
+            unfinished.read = (share, 0);
+        }
+        let before = unfinished.read.1;
+        let total = unfinished.partial.total;
+        let used_up = |len: usize| before + (len - start) >= budget && total - len > margin;
         let mut reads = 0;
         let step = loop {
+            if used_up(unfinished.partial.buffer.len()) {
+                break Step::More;
+            }
             let step = unfinished.partial.read(libc::MSG_DONTWAIT);
             unfinished.stall.has(unfinished.partial.buffer.len());
             reads += 1;
@@ -271,6 +369,7 @@ impl OsIpcReceiverSet {
                 _ => break step,
             }
         };
+        unfinished.read.1 += unfinished.partial.buffer.len() - start;
         match step {
             Step::Complete => Some(self.take_unfinished(token).partial.message()),
             Step::Broken => {
@@ -313,6 +412,15 @@ impl OsIpcReceiverSet {
         if entry.unfinished.is_some() {
             return;
         }
+        let taken = &entry.taken;
+        if taken.share == self.share
+            && (taken.messages >= self.share_messages || taken.bytes >= self.share_bytes)
+        {
+            if turn.full.iter().all(|&(full, _)| full != token) {
+                turn.full.push((token, turn.results.len()));
+            }
+            return;
+        }
         let (fd, id, group) = (entry.fd, entry.id, entry.group);
         // Nor while its group has as many unfinished messages as it may: what comes next may
         // be one more, and a first fragment cannot be put back. No event will tell again.
@@ -347,6 +455,9 @@ impl OsIpcReceiverSet {
                 OsIpcSelectionResult::ChannelClosed(id)
             },
         };
+        if let OsIpcSelectionResult::DataReceived(_, ref message) = result {
+            self.count(token, message.data.len());
+        }
         // In the order in which they are done: the channels that the next line frees, then
         // this result, then what else its channel has.
         turn.work.push_front(Work::Read(token));
@@ -355,7 +466,27 @@ impl OsIpcReceiverSet {
         self.read_what_can_go_on(turn);
     }
 
+    /// One message of `bytes` bytes counts against the share of the channel of `token`.
+    fn count(&mut self, token: Token, bytes: usize) {
+        let share = self.share;
+        let Some(entry) = self.pollfds.get_mut(&token) else {
+            return;
+        };
+        let taken = &mut entry.taken;
+        if taken.share != share {
+            *taken = Taken {
+                share,
+                ..Taken::default()
+            };
+        }
+        taken.messages += 1;
+        taken.bytes = taken.bytes.saturating_add(bytes);
+    }
+
     fn deliver(&mut self, token: Token, message: IpcMessage, turn: &mut Turn) {
+        // It counts against its channel's share as one that was whole in its first packet
+        // does, or a channel whose messages end later would be freed and read without end.
+        self.count(token, message.data.len());
         let id = self.pollfds[&token].id;
         turn.results
             .push(OsIpcSelectionResult::DataReceived(id, message));
@@ -369,6 +500,7 @@ impl OsIpcReceiverSet {
             partial,
             stall,
             watched: false,
+            read: (0, 0),
         }));
         self.waiting.push(token);
     }
