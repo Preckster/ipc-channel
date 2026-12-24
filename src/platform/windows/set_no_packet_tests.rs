@@ -99,10 +99,8 @@ fn a_packet_left_over_from_a_read_does_not_end_the_next_read_early() {
             }
             assert_eq!(queued.len(), 2);
             for (key, overlapped) in queued.into_iter().rev() {
-                unsafe {
-                    PostQueuedCompletionStatus(set.iocp.as_raw(), 0, key, Some(overlapped))
-                }
-                .unwrap();
+                unsafe { PostQueuedCompletionStatus(set.iocp.as_raw(), 0, key, Some(overlapped)) }
+                    .unwrap();
             }
 
             second_sender.send(b"Y", vec![], vec![]).unwrap();
