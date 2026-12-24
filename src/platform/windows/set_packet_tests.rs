@@ -96,13 +96,12 @@ fn other_read(handle: &WinHandle, length: usize) -> *mut OVERLAPPED {
     overlapped
 }
 
-/// The key and the address in the packet of a read that is in flight in the set.
+/// The key and the number in the packet of a read that is in flight in the set.
 fn read_in_flight(set: &OsIpcReceiverSet, index: usize) -> (usize, *mut OVERLAPPED) {
     let async_data = unsafe { set.readers[index].r#async.as_ref().unwrap().alias() };
-    let overlapped: *const OVERLAPPED = &***async_data.ov;
     (
         async_data.handle.as_raw().0 as usize,
-        overlapped as *mut OVERLAPPED,
+        async_data.ov.read as *mut OVERLAPPED,
     )
 }
 
@@ -473,7 +472,7 @@ fn a_set_can_be_dropped_although_a_read_does_not_end() {
         reader.entry_id = Some(0);
         reader.r#async = Some(AliasedCell::new(AsyncData {
             handle: handle.take(),
-            ov: NoDebug(Box::new(Overlapped::new(overlapped))),
+            ov: NoDebug(Box::new(Overlapped::new(overlapped, 0))),
             buf: Vec::with_capacity(PIPE_BUFFER_SIZE),
         }));
         set.readers.push(reader);

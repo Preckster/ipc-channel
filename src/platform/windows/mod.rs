@@ -27,7 +27,10 @@ use std::{
     mem,
     ops::{Deref, DerefMut, RangeFrom},
     ptr, slice,
-    sync::LazyLock,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        LazyLock,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -87,6 +90,9 @@ pub enum OsTrySelectError {
     #[error("No messages were received and no disconnections occurred.")]
     Empty,
 }
+
+/// The number of the next read that is begun.
+static NEXT_READ: AtomicUsize = AtomicUsize::new(1);
 
 static CURRENT_PROCESS_ID: LazyLock<u32> = LazyLock::new(std::process::id);
 static CURRENT_PROCESS_HANDLE: LazyLock<WinHandle> =
@@ -518,14 +524,18 @@ struct AsyncData {
     buf: Vec<u8>,
 }
 
-#[repr(transparent)]
-struct Overlapped(OVERLAPPED);
+/// What a read has on the heap: the kernel's part, and the number that the packet of its wait
+/// names. The number is here so that a reader, which the router sends in a message, stays small.
+struct Overlapped {
+    ov: OVERLAPPED,
+    read: usize,
+}
 
 impl Drop for Overlapped {
     fn drop(&mut self) {
         unsafe {
-            if !self.0.hEvent.is_invalid() {
-                let result = CloseHandle(self.0.hEvent);
+            if !self.ov.hEvent.is_invalid() {
+                let result = CloseHandle(self.ov.hEvent);
                 assert!(result.is_ok() || thread::panicking());
             }
         }
@@ -533,8 +543,8 @@ impl Drop for Overlapped {
 }
 
 impl Overlapped {
-    fn new(ov: OVERLAPPED) -> Self {
-        Self(ov)
+    fn new(ov: OVERLAPPED, read: usize) -> Self {
+        Self { ov, read }
     }
 }
 
@@ -542,13 +552,13 @@ impl Deref for Overlapped {
     type Target = OVERLAPPED;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.ov
     }
 }
 
 impl DerefMut for Overlapped {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.ov
     }
 }
 
@@ -689,7 +699,7 @@ impl MessageReader {
                 self.r#async.as_ref().unwrap().alias().handle.as_raw(),
                 self.r#async
                     .as_ref()
-                    .map(|a| std::ptr::addr_of!(a.alias().ov.0.deref().0)),
+                    .map(|a| std::ptr::addr_of!(a.alias().ov.0.deref().ov)),
             );
 
             if let Err(error) = result {
@@ -765,7 +775,10 @@ impl MessageReader {
             // for this read to the port of the end, which would tell that process the address
             // of the `OVERLAPPED`; the event is set as ever (topic `read-no-packet`).
             overlapped.hEvent = HANDLE((event.0 as usize | 1) as *mut _);
-            let ov = NoDebug(Box::new(Overlapped::new(overlapped)));
+            // The number is that of no other read in the process. The address of the
+            // `OVERLAPPED` and the value of the handle can both come back for a later read.
+            let read = NEXT_READ.fetch_add(1, Ordering::Relaxed);
+            let ov = NoDebug(Box::new(Overlapped::new(overlapped, read)));
             // A set hears of the end of the read from the event. The wait begins before the
             // read, so that the packets come in the order in which the reads end.
             self._wait = match self.set_port {
@@ -773,7 +786,7 @@ impl MessageReader {
                     port,
                     event,
                     self.handle.as_raw().0 as usize,
-                    &***ov,
+                    read,
                 )?),
                 None => None,
             };
@@ -826,9 +839,9 @@ impl MessageReader {
                 // `ReadFile` would return `false`, and the error code
                 // would be `ERROR_IO_PENDING`.  But in some situations,
                 // `ReadFile` can complete synchronously (returns `true`).
-                // Its result is then fetched like any other. In a set, no
-                // completion packet need come for it: see
-                // `OsIpcReceiverSet::keep()`.
+                // Its result is then fetched like any other. In a set,
+                // `OsIpcReceiverSet::keep()` posts a packet of its own for
+                // such a read, beside the one of the wait.
                 Ok(_) => Ok(()),
                 Err(err) => {
                     if err == ERROR_IO_PENDING.to_hresult() {
@@ -1733,15 +1746,16 @@ impl OsIpcReceiverSet {
 
     /// Put a reader into the set, or back into it, once its next read has begun.
     ///
-    /// The wait of a read queues its packet when the read ends, also when that is as soon as
-    /// it began. No packet comes for bytes that were in the buffer when the receiver was added,
-    /// so the set posts one of its own for such a reader. The IOCP hands out its packets in the
+    /// The wait of a read queues its packet when the read ends. No packet comes for bytes that
+    /// were in the buffer when the receiver was added, so the set posts one of its own for such
+    /// a reader, and also for a read that has ended already: of two packets for one read, the
+    /// second is passed over (topic `packet-is-a-hint`). The IOCP hands out its packets in the
     /// order in which they came, so messages of different channels are reported in the order in
     /// which they came, and a busy channel does not keep the others waiting.
     ///
     /// With an error the reader stays with the caller, and no read of it is in flight.
     fn keep(&mut self, reader: &mut MessageReader) -> Result<(), WinIpcError> {
-        if reader.r#async.is_none() {
+        if reader.r#async.is_none() || reader.end_of_read().is_some() {
             let number = self.next_own_packet;
             self.next_own_packet = number.wrapping_add(1);
             let posted = unsafe {
@@ -1753,6 +1767,7 @@ impl OsIpcReceiverSet {
                 )
             };
             if let Err(err) = posted {
+                let _ = reader.conclude_ended_read();
                 return Err(err.into());
             }
             reader.own_packet = Some(number);
@@ -1820,10 +1835,11 @@ impl OsIpcReceiverSet {
             if completion_key == OWN_PACKET {
                 return reader.own_packet == Some(ov_ptr as usize);
             }
+            // The packet of a wait names the number of its read in place of an `OVERLAPPED`.
             reader.r#async.as_ref().is_some_and(|cell| {
                 let async_data = unsafe { cell.alias() };
                 async_data.handle.as_raw().0 as usize == completion_key
-                    && ptr::eq(&***async_data.ov, ov_ptr)
+                    && async_data.ov.read == ov_ptr as usize
             })
         })?;
 
@@ -1847,8 +1863,8 @@ impl OsIpcReceiverSet {
         Some((reader, result))
     }
 
-    /// Take the next completion packet, whatever it tells of: its key, and the address of the
-    /// `OVERLAPPED` that it names. An error is one of the wait.
+    /// Take the next completion packet, whatever it tells of: its key, and the value that it
+    /// carries in place of the address of an `OVERLAPPED`. An error is one of the wait.
     fn next_packet(&self, wait: u32) -> Result<(usize, *mut OVERLAPPED), WinError> {
         unsafe {
             let mut nbytes: u32 = 0;

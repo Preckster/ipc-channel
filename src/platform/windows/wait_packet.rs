@@ -58,13 +58,14 @@ unsafe impl Send for SetPort {}
 pub(super) struct WaitPacket(WinHandle);
 
 impl WaitPacket {
-    /// Have a packet with `key` and `overlapped` queued to `port` when `event` is set.
-    /// Neither is looked at by Windows: the packet only carries them.
+    /// Have a packet with `key` and the number `read` queued to `port` when `event` is set.
+    /// Windows looks at neither: the packet only carries them, `read` in the place of the
+    /// address of an `OVERLAPPED`.
     pub(super) fn new(
         port: SetPort,
         event: HANDLE,
         key: usize,
-        overlapped: *const OVERLAPPED,
+        read: usize,
     ) -> Result<WaitPacket, WinError> {
         let mut handle = HANDLE::default();
         unsafe { NtCreateWaitCompletionPacket(&mut handle, GENERIC_ALL, std::ptr::null()) }.ok()?;
@@ -75,7 +76,7 @@ impl WaitPacket {
                 port.0,
                 event,
                 key,
-                overlapped,
+                read as *const OVERLAPPED,
                 NTSTATUS(0),
                 0,
                 std::ptr::null_mut(),

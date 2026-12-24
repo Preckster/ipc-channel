@@ -58,7 +58,8 @@ mod bounds {
     use crate::platform::limits::MAX_MESSAGE_LEN;
     use std::time::{Duration, Instant};
 
-    /// The most unfinished messages of one group.
+    /// The most unfinished messages of one group. A set does not drop one to keep this: it
+    /// reads none of the group's other channels meanwhile.
     pub(crate) const MOST_OF_A_GROUP: usize = 8;
 
     /// The most descriptors that the unfinished messages of one group may hold (Unix).
@@ -162,7 +163,8 @@ mod bounds {
     }
 
     /// One message that has to go so that the bounds hold, if they do not. `messages` names
-    /// each unfinished message of a set.
+    /// each unfinished message of a set. The number of a group's messages is not looked at
+    /// here: see [`MOST_OF_A_GROUP`].
     ///
     /// A group over its bounds loses its own message that has stood still the longest. A set
     /// over its bound takes it from the group that holds the most.
@@ -175,9 +177,7 @@ mod bounds {
         };
         for (_, message) in messages {
             let group = message.group;
-            if of(group).count() > MOST_OF_A_GROUP
-                || of(group).map(|(_, m)| m.descriptors).sum::<usize>()
-                    > MOST_DESCRIPTORS_OF_A_GROUP
+            if of(group).map(|(_, m)| m.descriptors).sum::<usize>() > MOST_DESCRIPTORS_OF_A_GROUP
                 || of(group).map(|(_, m)| m.bytes).sum::<usize>() > MOST_BYTES_OF_A_GROUP
             {
                 return longest_still(group);
@@ -245,11 +245,6 @@ mod bounds {
         #[test]
         fn a_group_pushes_out_only_its_own() {
             // The honest message is the oldest of all.
-            let all = stalls(&[(2, 1), (1, MOST_OF_A_GROUP)]);
-            assert_eq!(victim(&all), None);
-            let all = stalls(&[(2, 1), (1, MOST_OF_A_GROUP + 1)]);
-            assert_eq!(victim(&all), Some(1));
-
             let mut all = stalls(&[(2, 1), (1, 2)]);
             all[1].descriptors = 100;
             all[2].descriptors = 29;

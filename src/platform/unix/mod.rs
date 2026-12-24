@@ -536,6 +536,9 @@ pub struct OsIpcReceiverSet {
     events: Events,
     /// The channels with an unfinished message.
     waiting: Vec<Token>,
+    /// The channels that are not read while their group has as many unfinished messages as
+    /// it may, in the order in which they were to be read.
+    held: Vec<Token>,
     /// The channels that still had something when their turn ended (topic `fair-turn`).
     left: Vec<Token>,
     /// The number of the running share of a turn, to count what a channel has given in it.
@@ -573,6 +576,7 @@ impl OsIpcReceiverSet {
             pollfds: HashMap::with_hasher(fx),
             events: Events::with_capacity(10),
             waiting: Vec::new(),
+            held: Vec::new(),
             left: Vec::new(),
             share: 0,
             share_messages: partial::MOST_MESSAGES_IN_A_SHARE,
