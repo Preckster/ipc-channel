@@ -60,8 +60,10 @@ fn a_channel_gives_two_shares_in_a_turn_and_the_rest_later() {
     let mut first = from(a_id, 0..8);
     first.push((b_id, 100));
     assert_eq!(turn(&mut set), first);
+    // A new event for a channel that has something left gives it no third share.
+    send(&a, &[20]);
     assert_eq!(turn(&mut set), from(a_id, 8..16));
-    assert_eq!(turn(&mut set), from(a_id, 16..20));
+    assert_eq!(turn(&mut set), from(a_id, 16..21));
     nothing_more(&mut set);
 }
 
