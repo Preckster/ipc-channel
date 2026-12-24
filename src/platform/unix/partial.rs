@@ -308,10 +308,7 @@ impl OsIpcReceiverSet {
             // put into a message, and only its own place in the set ends.
             Err(_) => {
                 self.pollfds.remove(&token);
-                self.poll
-                    .registry()
-                    .deregister(&mut SourceFd(&fd))
-                    .unwrap();
+                self.poll.registry().deregister(&mut SourceFd(&fd)).unwrap();
                 unsafe {
                     libc::close(fd);
                 }
