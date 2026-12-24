@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use windows::core::PCSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, CompareObjectHandles, DuplicateHandle, DUPLICATE_HANDLE_OPTIONS,
-    GetLastError, SetLastError, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND,
+    CloseHandle, CompareObjectHandles, DuplicateHandle, GetLastError, SetLastError,
+    DUPLICATE_HANDLE_OPTIONS, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND,
     ERROR_NO_SYSTEM_RESOURCES, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
