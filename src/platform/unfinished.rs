@@ -8,15 +8,12 @@
 
 //! The messages that a receiver set has begun to read and has not finished: whose they count as,
 //! how many there may be, and how long one may stand still. Topic `unfinished-message`.
-//!
-//! So far only the Unix set has such messages. On Windows a set still waits for the data of a
-//! large message, and a group changes nothing.
 
 /// Whom the unfinished messages of a receiver count against, for example one process that sends.
 ///
 /// The bounds hold for each group, so that one group cannot push out the messages of another.
 /// Receivers that are added without a group share [`Group::default`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Group {
     id: u64,
 }
@@ -40,6 +37,7 @@ impl Group {
         target_os = "openbsd",
         target_os = "freebsd",
         target_os = "illumos",
+        target_os = "windows",
     )
 ))]
 pub(crate) use self::bounds::*;
@@ -51,6 +49,7 @@ pub(crate) use self::bounds::*;
         target_os = "openbsd",
         target_os = "freebsd",
         target_os = "illumos",
+        target_os = "windows",
     )
 ))]
 mod bounds {

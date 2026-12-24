@@ -477,6 +477,7 @@ impl IpcReceiverSet {
                 target_os = "openbsd",
                 target_os = "freebsd",
                 target_os = "illumos",
+                target_os = "windows",
             )
         ))]
         return Ok(self
@@ -489,6 +490,7 @@ impl IpcReceiverSet {
                 target_os = "openbsd",
                 target_os = "freebsd",
                 target_os = "illumos",
+                target_os = "windows",
             )
         )))]
         {

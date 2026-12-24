@@ -154,6 +154,8 @@ struct PollEntry {
     group: Group,
     /// The message of this channel that has not all arrived yet.
     unfinished: Option<Box<Unfinished>>,
+    /// Whether the channel is in the set's list of held channels.
+    held: bool,
     /// What the channel has given in its latest share of a turn.
     taken: partial::Taken,
 }
@@ -606,6 +608,7 @@ impl OsIpcReceiverSet {
             fd,
             group,
             unfinished: None,
+            held: false,
             taken: partial::Taken::default(),
         };
         self.poll

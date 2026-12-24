@@ -249,14 +249,29 @@ impl OsIpcReceiverSet {
     /// and before it the channels that were held back for its group, which have waited longer.
     fn read_what_can_go_on(&mut self, turn: &mut Turn) {
         turn.read_freed_first();
-        for index in (0..self.held.len()).rev() {
-            let token = self.held[index];
-            if !self.group_is_full(self.pollfds[&token].group) {
-                // Should the first of them fill the group again, `read_next` holds the
-                // others again, in the same order.
-                turn.work.push_front(Work::Read(token));
-                self.held.remove(index);
+        if self.held.is_empty() {
+            return;
+        }
+        // Once for all of them: many channels can be held.
+        let full: Vec<Group> = self
+            .waiting
+            .iter()
+            .map(|token| self.pollfds[token].group)
+            .filter(|&group| self.group_is_full(group))
+            .collect();
+        let mut released = Vec::new();
+        self.held.retain(|token| {
+            let entry = self.pollfds.get_mut(token).expect("a held channel");
+            entry.held = full.contains(&entry.group);
+            if !entry.held {
+                released.push(*token);
             }
+            entry.held
+        });
+        // Should the first of them fill the group again, `read_next` holds the others
+        // again, in the same order.
+        for token in released.into_iter().rev() {
+            turn.work.push_front(Work::Read(token));
         }
     }
 
@@ -425,7 +440,9 @@ impl OsIpcReceiverSet {
         // Nor while its group has as many unfinished messages as it may: what comes next may
         // be one more, and a first fragment cannot be put back. No event will tell again.
         if self.group_is_full(group) {
-            if !self.held.contains(&token) {
+            let entry = self.pollfds.get_mut(&token).expect("looked up above");
+            if !entry.held {
+                entry.held = true;
                 self.held.push(token);
             }
             return;

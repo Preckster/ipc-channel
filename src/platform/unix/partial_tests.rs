@@ -16,6 +16,7 @@ use crate::ipc::{self, IpcReceiver};
 use crate::platform::limits::MAX_MESSAGE_LEN;
 use crate::platform::unfinished::{MOST_DESCRIPTORS_OF_A_GROUP, MOST_IN_A_SET, MOST_OF_A_GROUP};
 use crate::router::RouterProxy;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
@@ -738,6 +739,120 @@ fn every_unfinished_message_is_read_before_a_freed_channel() {
             whole(z_id, b"w")
         ]
     );
+}
+
+/// Random work on two groups with shares of a few messages, so that channels are held for their
+/// group and left over for the next turn at once: each channel's messages arrive whole and in
+/// their order, its end last, and a channel is held only while its group is full.
+#[test]
+fn small_shares_and_full_groups_lose_nothing() {
+    struct Side {
+        sender: Option<OsIpcSender>,
+        rests: Vec<(OsIpcSender, Vec<u8>)>,
+        expected: Vec<Option<Vec<u8>>>,
+        got: Vec<Option<Vec<u8>>>,
+    }
+    fn take_in(set: &mut OsIpcReceiverSet, sides: &mut HashMap<u64, Side>, all: Vec<Event>) {
+        for (id, message) in all {
+            sides.get_mut(&id).unwrap().got.push(message);
+        }
+        for token in &set.held {
+            let group = set.pollfds[token].group;
+            assert!(set.pollfds[token].held);
+            let count = set
+                .waiting
+                .iter()
+                .filter(|waiting| set.pollfds[*waiting].group == group)
+                .count();
+            assert_eq!(count, MOST_OF_A_GROUP, "held for nothing");
+        }
+    }
+
+    let mut most_held = 0;
+    for seed in 1..=200u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % below
+        };
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        set.stall_limit = None;
+        set.share_messages = 1 + random(3);
+        let mut sides = HashMap::new();
+        let mut ids = Vec::new();
+        for number in 0..24u64 {
+            let (sender, id) = member(&mut set, 1 + number % 2);
+            ids.push(id);
+            let side = Side {
+                sender: Some(sender),
+                rests: vec![],
+                expected: vec![],
+                got: vec![],
+            };
+            sides.insert(id, side);
+        }
+        for step in 0..300u32 {
+            let id = ids[random(ids.len())];
+            let side = sides.get_mut(&id).unwrap();
+            let data = [&id.to_le_bytes()[..], &step.to_le_bytes()[..]].concat();
+            match random(10) {
+                0..=2 => {
+                    if let Some(sender) = &side.sender {
+                        sender.send(&data, vec![], vec![]).unwrap();
+                        side.expected.push(Some(data));
+                    }
+                },
+                3..=5 => {
+                    if let Some(sender) = &side.sender {
+                        let rest = begin(sender, data.len(), &data[..3], &[]);
+                        side.rests.push((rest, data[3..].to_vec()));
+                        side.expected.push(Some(data));
+                    }
+                },
+                6..=7 => {
+                    if !side.rests.is_empty() {
+                        let index = random(side.rests.len());
+                        let (rest, left) = side.rests.remove(index);
+                        assert!(write(&rest, &left[..4]));
+                        assert!(write(&rest, &left[4..]));
+                    }
+                },
+                8 => {
+                    if random(20) == 0 {
+                        side.sender = None;
+                    }
+                },
+                _ => {
+                    let all = set.try_select().map(events).unwrap_or_default();
+                    take_in(&mut set, &mut sides, all);
+                    most_held = most_held.max(set.held.len());
+                },
+            }
+        }
+        for side in sides.values_mut() {
+            side.sender = None;
+            side.expected.push(None);
+            for (rest, left) in side.rests.drain(..) {
+                assert!(write(&rest, &left));
+            }
+        }
+        let start = Instant::now();
+        while sides.values().any(|side| side.got.len() < side.expected.len()) {
+            assert!(
+                start.elapsed() < PATIENCE,
+                "seed {seed}: something never came"
+            );
+            let all = set.try_select_timeout(SOON).map(events).unwrap_or_default();
+            take_in(&mut set, &mut sides, all);
+        }
+        for (id, side) in &sides {
+            assert_eq!(side.got, side.expected, "seed {seed}, channel {id}");
+        }
+        assert!(set.held.is_empty() && set.waiting.is_empty() && set.pollfds.is_empty());
+    }
+    assert!(most_held > 1, "no run held channels");
 }
 
 /// Set for the run of a test program that replaces its own standard error.
