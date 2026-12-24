@@ -12,7 +12,7 @@
 // `packet-is-a-hint`, `read-no-packet` and `unfinished-message`.
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
-use crate::platform::unfinished::{stall_limit, Group};
+use crate::platform::unfinished::{stall_limit, Group, MOST_BYTES_OF_A_GROUP};
 use postcard;
 use serde_core;
 use thiserror::Error;
@@ -1687,6 +1687,9 @@ pub struct OsIpcReceiverSet {
 
     /// How long an unfinished message may stand still.
     stall_limit: Option<Duration>,
+
+    /// The most bytes that the unfinished messages of one group may have received.
+    most_bytes: usize,
 }
 
 impl Drop for OsIpcReceiverSet {
@@ -1742,6 +1745,7 @@ impl OsIpcReceiverSet {
                 closed_readers: vec![],
                 kept: Kept::default(),
                 stall_limit: stall_limit(),
+                most_bytes: MOST_BYTES_OF_A_GROUP,
             })
         }
     }
@@ -2027,6 +2031,7 @@ impl OsIpcReceiverSet {
         // from channels that got closed before being added to the set,
         // and thus received "closed" notifications while being added.
         self.closed_readers.drain(..).for_each(|entry_id| {
+            self.kept.forget(entry_id);
             selection_results.push(OsIpcSelectionResult::ChannelClosed(entry_id))
         });
 
@@ -2096,6 +2101,7 @@ impl OsIpcReceiverSet {
         // from channels that got closed before being added to the set,
         // and thus received "closed" notifications while being added.
         self.closed_readers.drain(..).for_each(|entry_id| {
+            self.kept.forget(entry_id);
             selection_results.push(OsIpcSelectionResult::ChannelClosed(entry_id))
         });
 

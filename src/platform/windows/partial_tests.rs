@@ -632,6 +632,53 @@ fn a_sender_that_could_not_run_while_the_set_was_busy_is_not_dropped() {
     assert_eq!(take(&mut set, 1), [whole(a_id, b"onetwo")]);
 }
 
+/// Write `len` bytes of a message while the set reads.
+fn feed(set: &mut OsIpcReceiverSet, rest: OsIpcSender, len: usize) -> (OsIpcSender, Vec<Event>) {
+    let writer = thread::spawn(move || {
+        assert!(write(&rest, &vec![1; len]));
+        rest
+    });
+    let start = Instant::now();
+    let mut got = Vec::new();
+    while !writer.is_finished() {
+        assert!(start.elapsed() < PATIENCE);
+        if let Ok(results) = set.try_select_timeout(Duration::from_millis(10)) {
+            got.extend(events(results));
+        }
+    }
+    got.extend(all_within(set, Duration::from_millis(100)));
+    (writer.join().unwrap(), got)
+}
+
+/// Messages that begin small are held to the bytes of their group while they grow.
+#[test]
+fn a_group_is_held_to_its_bytes_while_its_messages_grow() {
+    const PIECE: usize = 100_000;
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.stall_limit = None;
+    set.most_bytes = 2 * PIECE;
+    let start = |set: &mut OsIpcReceiverSet, group| {
+        let (sender, id) = member(set, group);
+        let rest = begin(&sender, 1 << 20);
+        let (rest, got) = feed(set, rest, 1);
+        assert!(got.is_empty());
+        (sender, rest, id)
+    };
+    // The message of another group stands still the longest of all.
+    let other = start(&mut set, 2);
+    let (other_rest, got) = feed(&mut set, other.1, PIECE + PIECE / 2);
+    assert!(got.is_empty());
+    let first = start(&mut set, 1);
+    let (first_rest, got) = feed(&mut set, first.1, PIECE + PIECE / 2);
+    assert!(got.is_empty());
+    let grown = start(&mut set, 1);
+    let (_grown_rest, got) = feed(&mut set, grown.1, PIECE);
+    assert_eq!(got, [unreadable(first.2)]);
+    assert_eq!(set.kept.unfinished.len(), 2);
+    assert!(!write(&first_rest, b"a"));
+    assert!(write(&other_rest, b"a"));
+}
+
 #[test]
 fn the_end_of_a_sender_ends_its_unfinished_message() {
     let mut set = OsIpcReceiverSet::new().unwrap();

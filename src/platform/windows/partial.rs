@@ -346,7 +346,7 @@ impl OsIpcReceiverSet {
             Some(_) => {
                 self.kept.unfinished.push(unfinished);
                 // What is in the pipe already is taken at once.
-                self.read_pipe(self.kept.unfinished.len() - 1, results);
+                self.read_pipe(self.kept.serial, results);
                 self.keep_the_bounds(results);
             },
         }
@@ -388,21 +388,36 @@ impl OsIpcReceiverSet {
     /// Read every unfinished message as far as it goes. One that is complete goes into the
     /// results, and its channel is free again.
     pub(super) fn read_unfinished(&mut self, results: &mut Vec<OsIpcSelectionResult>) {
-        let mut index = 0;
-        while index < self.kept.unfinished.len() {
-            if !self.read_pipe(index, results) {
-                index += 1;
-            }
+        // By number, not by place: reading one message on may drop others. They are in the
+        // order of their numbers.
+        let mut last = 0;
+        while let Some(serial) = self
+            .kept
+            .unfinished
+            .iter()
+            .map(|unfinished| unfinished.serial)
+            .find(|&serial| serial > last)
+        {
+            last = serial;
+            self.read_pipe(serial, results);
         }
     }
 
-    /// Read the unfinished message at `index` until nothing is there or it has ended. Says
-    /// whether it has ended, and so is no longer at `index`.
-    fn read_pipe(&mut self, index: usize, results: &mut Vec<OsIpcSelectionResult>) -> bool {
+    /// Read the unfinished message with `serial` until nothing is there or it has ended.
+    fn read_pipe(&mut self, serial: u64, results: &mut Vec<OsIpcSelectionResult>) {
         for _ in 0..MOST_READS_IN_A_PASS {
+            // Looked up each time: keeping the bounds may have dropped this one, or others.
+            let Some(index) = self
+                .kept
+                .unfinished
+                .iter()
+                .position(|unfinished| unfinished.serial == serial)
+            else {
+                return;
+            };
             let unfinished = &mut self.kept.unfinished[index];
             let Some(result) = unfinished.pipe.conclude_ended_read() else {
-                return false;
+                return;
             };
             let len = unfinished.pipe.read_buf.len();
             // A read of nothing is what a sender of this library never writes, and one that
@@ -410,16 +425,16 @@ impl OsIpcReceiverSet {
             let goes_on = result.is_ok() && len > unfinished.stall.bytes;
             unfinished.stall.has(len);
             let size = unfinished.size;
-            if goes_on && len < size && read_on(&mut unfinished.pipe, size).is_ok() {
-                continue;
+            if !(goes_on && len < size && read_on(&mut unfinished.pipe, size).is_ok()) {
+                let unfinished = self.kept.unfinished.remove(index);
+                self.end(unfinished, goes_on && len >= size, results);
+                return;
             }
-            let unfinished = self.kept.unfinished.remove(index);
-            self.end(unfinished, goes_on && len >= size, results);
-            return true;
+            // The message has grown, and its group may now hold more than it may.
+            self.keep_the_bounds(results);
         }
         // The read in flight may have ended already.
         self.kept.more = true;
-        false
     }
 
     /// Note that the set waits now.
@@ -457,7 +472,7 @@ impl OsIpcReceiverSet {
                 .iter()
                 .map(|unfinished| (unfinished.serial, &unfinished.stall))
                 .collect();
-            let Some(victim) = over_the_bounds(&messages) else {
+            let Some(victim) = over_the_bounds(&messages, self.most_bytes) else {
                 return;
             };
             self.give_up(victim, "there are too many unfinished messages", results);

@@ -166,8 +166,12 @@ mod bounds {
     /// here: see [`MOST_OF_A_GROUP`].
     ///
     /// A group over its bounds loses its own message that has stood still the longest. A set
-    /// over its bound takes it from the group that holds the most.
-    pub(crate) fn over_the_bounds<K: Copy>(messages: &[(K, &Stall)]) -> Option<K> {
+    /// over its bound takes it from the group that holds the most. `most_bytes` is
+    /// [`MOST_BYTES_OF_A_GROUP`], or less in a test.
+    pub(crate) fn over_the_bounds<K: Copy>(
+        messages: &[(K, &Stall)],
+        most_bytes: usize,
+    ) -> Option<K> {
         let of = |group: Group| messages.iter().filter(move |(_, m)| m.group == group);
         let longest_still = |group: Group| {
             of(group)
@@ -177,7 +181,7 @@ mod bounds {
         for (_, message) in messages {
             let group = message.group;
             if of(group).map(|(_, m)| m.descriptors).sum::<usize>() > MOST_DESCRIPTORS_OF_A_GROUP
-                || of(group).map(|(_, m)| m.bytes).sum::<usize>() > MOST_BYTES_OF_A_GROUP
+                || of(group).map(|(_, m)| m.bytes).sum::<usize>() > most_bytes
             {
                 return longest_still(group);
             }
@@ -238,7 +242,10 @@ mod bounds {
         }
 
         fn victim(all: &[Stall]) -> Option<usize> {
-            over_the_bounds(&all.iter().enumerate().collect::<Vec<_>>())
+            over_the_bounds(
+                &all.iter().enumerate().collect::<Vec<_>>(),
+                MOST_BYTES_OF_A_GROUP,
+            )
         }
 
         #[test]

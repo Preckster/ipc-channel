@@ -14,7 +14,9 @@
 //! next. Topic `fair-turn`.
 
 use super::*;
-use crate::platform::unfinished::{over_the_bounds, Stall, MOST_IN_A_SET, MOST_OF_A_GROUP};
+use crate::platform::unfinished::{
+    over_the_bounds, Stall, MOST_BYTES_OF_A_GROUP, MOST_IN_A_SET, MOST_OF_A_GROUP,
+};
 use std::collections::VecDeque;
 use std::io::Write;
 
@@ -568,7 +570,7 @@ impl OsIpcReceiverSet {
                 })
                 .collect();
             debug_assert!(messages.len() <= MOST_IN_A_SET + 1);
-            let Some(victim) = over_the_bounds(&messages) else {
+            let Some(victim) = over_the_bounds(&messages, MOST_BYTES_OF_A_GROUP) else {
                 return;
             };
             self.give_up(victim, "there are too many unfinished messages", turn);
