@@ -63,6 +63,8 @@ fn a_channel_gives_two_shares_in_a_turn_and_the_rest_later() {
     // A new event for a channel that has something left gives it no third share.
     send(&a, &[20]);
     assert_eq!(turn(&mut set), from(a_id, 8..16));
+    // And it is noted once, or the note would grow with every turn.
+    assert_eq!(set.left.len(), 1);
     assert_eq!(turn(&mut set), from(a_id, 16..21));
     nothing_more(&mut set);
 }

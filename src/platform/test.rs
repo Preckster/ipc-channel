@@ -1245,10 +1245,7 @@ fn busy_senders_do_not_keep_an_honest_one_waiting() {
             }
         }
         longest = longest.max(sent.elapsed());
-        assert!(
-            longest < LONGEST_WAIT,
-            "message {round} waited {longest:?}"
-        );
+        assert!(longest < LONGEST_WAIT, "message {round} waited {longest:?}");
     }
     println!("the longest wait of an honest message: {longest:?}");
     drop(set);
