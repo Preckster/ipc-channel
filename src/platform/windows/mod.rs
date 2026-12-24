@@ -60,7 +60,7 @@ use windows::{
                 ConnectNamedPipe, CreateNamedPipeA, GetNamedPipeServerProcessId,
                 PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
             },
-            Threading::{CreateEventA, GetCurrentProcess, ResetEvent, INFINITE},
+            Threading::{CreateEventA, GetCurrentProcess, INFINITE},
             IO::{
                 CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetOverlappedResultEx,
                 GetQueuedCompletionStatus, PostQueuedCompletionStatus, OVERLAPPED,
@@ -993,7 +993,9 @@ impl MessageReader {
                 timeout,
                 false,
             );
-            let _ = ResetEvent(
+            #[cfg(test)]
+            tests::after_read_wait();
+            let _ = windows::Win32::System::Threading::ResetEvent(
                 self.r#async
                     .as_mut()
                     .unwrap()
