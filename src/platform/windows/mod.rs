@@ -27,7 +27,10 @@ use std::{
     mem,
     ops::{Deref, DerefMut, RangeFrom},
     ptr, slice,
-    sync::LazyLock,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        LazyLock,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -87,6 +90,9 @@ pub enum OsTrySelectError {
     #[error("No messages were received and no disconnections occurred.")]
     Empty,
 }
+
+/// The number of the next read that is begun. Never 0, which a reader without a read has.
+static NEXT_READ: AtomicUsize = AtomicUsize::new(1);
 
 static CURRENT_PROCESS_ID: LazyLock<u32> = LazyLock::new(std::process::id);
 static CURRENT_PROCESS_HANDLE: LazyLock<WinHandle> =
@@ -622,6 +628,9 @@ struct MessageReader {
     /// See `OsIpcReceiverSet::keep()`.
     own_packet: Option<usize>,
 
+    /// The number of the last read that was begun, which the packet of its wait names.
+    read_number: usize,
+
     /// The port of the set that this reader is in.
     set_port: Option<SetPort>,
 
@@ -657,6 +666,7 @@ impl MessageReader {
             r#async: None,
             entry_id: None,
             own_packet: None,
+            read_number: 0,
             set_port: None,
             _wait: None,
         }
@@ -766,6 +776,9 @@ impl MessageReader {
             // of the `OVERLAPPED`; the event is set as ever (topic `read-no-packet`).
             overlapped.hEvent = HANDLE((event.0 as usize | 1) as *mut _);
             let ov = NoDebug(Box::new(Overlapped::new(overlapped)));
+            // The number is that of no other read in the process. The address of the
+            // `OVERLAPPED` and the value of the handle can both come back for a later read.
+            self.read_number = NEXT_READ.fetch_add(1, Ordering::Relaxed);
             // A set hears of the end of the read from the event. The wait begins before the
             // read, so that the packets come in the order in which the reads end.
             self._wait = match self.set_port {
@@ -773,7 +786,7 @@ impl MessageReader {
                     port,
                     event,
                     self.handle.as_raw().0 as usize,
-                    &***ov,
+                    self.read_number,
                 )?),
                 None => None,
             };
@@ -1822,11 +1835,12 @@ impl OsIpcReceiverSet {
             if completion_key == OWN_PACKET {
                 return reader.own_packet == Some(ov_ptr as usize);
             }
-            reader.r#async.as_ref().is_some_and(|cell| {
-                let async_data = unsafe { cell.alias() };
-                async_data.handle.as_raw().0 as usize == completion_key
-                    && ptr::eq(&***async_data.ov, ov_ptr)
-            })
+            // The packet of a wait names the number of its read in place of an `OVERLAPPED`.
+            reader.read_number == ov_ptr as usize
+                && reader.r#async.as_ref().is_some_and(|cell| {
+                    let async_data = unsafe { cell.alias() };
+                    async_data.handle.as_raw().0 as usize == completion_key
+                })
         })?;
 
         // The packet is only a hint. What counts is what the read itself says.
@@ -1849,8 +1863,8 @@ impl OsIpcReceiverSet {
         Some((reader, result))
     }
 
-    /// Take the next completion packet, whatever it tells of: its key, and the address of the
-    /// `OVERLAPPED` that it names. An error is one of the wait.
+    /// Take the next completion packet, whatever it tells of: its key, and the value that it
+    /// carries in place of the address of an `OVERLAPPED`. An error is one of the wait.
     fn next_packet(&self, wait: u32) -> Result<(usize, *mut OVERLAPPED), WinError> {
         unsafe {
             let mut nbytes: u32 = 0;

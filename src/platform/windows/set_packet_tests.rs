@@ -96,13 +96,13 @@ fn other_read(handle: &WinHandle, length: usize) -> *mut OVERLAPPED {
     overlapped
 }
 
-/// The key and the address in the packet of a read that is in flight in the set.
+/// The key and the number in the packet of a read that is in flight in the set.
 fn read_in_flight(set: &OsIpcReceiverSet, index: usize) -> (usize, *mut OVERLAPPED) {
-    let async_data = unsafe { set.readers[index].r#async.as_ref().unwrap().alias() };
-    let overlapped: *const OVERLAPPED = &***async_data.ov;
+    let reader = &set.readers[index];
+    let async_data = unsafe { reader.r#async.as_ref().unwrap().alias() };
     (
         async_data.handle.as_raw().0 as usize,
-        overlapped as *mut OVERLAPPED,
+        reader.read_number as *mut OVERLAPPED,
     )
 }
 
