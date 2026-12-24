@@ -91,7 +91,7 @@ pub enum OsTrySelectError {
     Empty,
 }
 
-/// The number of the next read that is begun. Never 0, which a reader without a read has.
+/// The number of the next read that is begun.
 static NEXT_READ: AtomicUsize = AtomicUsize::new(1);
 
 static CURRENT_PROCESS_ID: LazyLock<u32> = LazyLock::new(std::process::id);
@@ -524,14 +524,18 @@ struct AsyncData {
     buf: Vec<u8>,
 }
 
-#[repr(transparent)]
-struct Overlapped(OVERLAPPED);
+/// What a read has on the heap: the kernel's part, and the number that the packet of its wait
+/// names. The number is here so that a reader, which the router sends in a message, stays small.
+struct Overlapped {
+    ov: OVERLAPPED,
+    read: usize,
+}
 
 impl Drop for Overlapped {
     fn drop(&mut self) {
         unsafe {
-            if !self.0.hEvent.is_invalid() {
-                let result = CloseHandle(self.0.hEvent);
+            if !self.ov.hEvent.is_invalid() {
+                let result = CloseHandle(self.ov.hEvent);
                 assert!(result.is_ok() || thread::panicking());
             }
         }
@@ -539,8 +543,8 @@ impl Drop for Overlapped {
 }
 
 impl Overlapped {
-    fn new(ov: OVERLAPPED) -> Self {
-        Self(ov)
+    fn new(ov: OVERLAPPED, read: usize) -> Self {
+        Self { ov, read }
     }
 }
 
@@ -548,13 +552,13 @@ impl Deref for Overlapped {
     type Target = OVERLAPPED;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.ov
     }
 }
 
 impl DerefMut for Overlapped {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.ov
     }
 }
 
@@ -628,9 +632,6 @@ struct MessageReader {
     /// See `OsIpcReceiverSet::keep()`.
     own_packet: Option<usize>,
 
-    /// The number of the last read that was begun, which the packet of its wait names.
-    read_number: usize,
-
     /// The port of the set that this reader is in.
     set_port: Option<SetPort>,
 
@@ -666,7 +667,6 @@ impl MessageReader {
             r#async: None,
             entry_id: None,
             own_packet: None,
-            read_number: 0,
             set_port: None,
             _wait: None,
         }
@@ -699,7 +699,7 @@ impl MessageReader {
                 self.r#async.as_ref().unwrap().alias().handle.as_raw(),
                 self.r#async
                     .as_ref()
-                    .map(|a| std::ptr::addr_of!(a.alias().ov.0.deref().0)),
+                    .map(|a| std::ptr::addr_of!(a.alias().ov.0.deref().ov)),
             );
 
             if let Err(error) = result {
@@ -775,10 +775,10 @@ impl MessageReader {
             // for this read to the port of the end, which would tell that process the address
             // of the `OVERLAPPED`; the event is set as ever (topic `read-no-packet`).
             overlapped.hEvent = HANDLE((event.0 as usize | 1) as *mut _);
-            let ov = NoDebug(Box::new(Overlapped::new(overlapped)));
             // The number is that of no other read in the process. The address of the
             // `OVERLAPPED` and the value of the handle can both come back for a later read.
-            self.read_number = NEXT_READ.fetch_add(1, Ordering::Relaxed);
+            let read = NEXT_READ.fetch_add(1, Ordering::Relaxed);
+            let ov = NoDebug(Box::new(Overlapped::new(overlapped, read)));
             // A set hears of the end of the read from the event. The wait begins before the
             // read, so that the packets come in the order in which the reads end.
             self._wait = match self.set_port {
@@ -786,7 +786,7 @@ impl MessageReader {
                     port,
                     event,
                     self.handle.as_raw().0 as usize,
-                    self.read_number,
+                    read,
                 )?),
                 None => None,
             };
@@ -1836,11 +1836,11 @@ impl OsIpcReceiverSet {
                 return reader.own_packet == Some(ov_ptr as usize);
             }
             // The packet of a wait names the number of its read in place of an `OVERLAPPED`.
-            reader.read_number == ov_ptr as usize
-                && reader.r#async.as_ref().is_some_and(|cell| {
-                    let async_data = unsafe { cell.alias() };
-                    async_data.handle.as_raw().0 as usize == completion_key
-                })
+            reader.r#async.as_ref().is_some_and(|cell| {
+                let async_data = unsafe { cell.alias() };
+                async_data.handle.as_raw().0 as usize == completion_key
+                    && async_data.ov.read == ov_ptr as usize
+            })
         })?;
 
         // The packet is only a hint. What counts is what the read itself says.
