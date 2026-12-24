@@ -25,8 +25,9 @@ use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStat
 use super::ends_in_time;
 use crate::platform::windows::{channel, write_buf, AtomicMode, OsIpcReceiver, WinHandle};
 
-/// Tie the end of `receiver` to a new completion port, through a handle of its own.
-fn tie(receiver: &OsIpcReceiver) -> (WinHandle, WinHandle) {
+/// A second handle of the end of `receiver`. It is taken before the receiver reads: a read in
+/// flight holds the reader's own handle.
+fn second_handle(receiver: &OsIpcReceiver) -> WinHandle {
     let mut copy = INVALID_HANDLE_VALUE;
     unsafe {
         DuplicateHandle(
@@ -40,11 +41,15 @@ fn tie(receiver: &OsIpcReceiver) -> (WinHandle, WinHandle) {
         )
     }
     .unwrap();
+    WinHandle::new(copy)
+}
+
+/// Tie the end that `copy` is a handle of to a new completion port.
+fn tie(copy: &WinHandle) -> WinHandle {
     let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 0) }.unwrap();
     let port = WinHandle::new(port);
-    let copy = WinHandle::new(copy);
     unsafe { CreateIoCompletionPort(copy.as_raw(), Some(port.as_raw()), 1, 0) }.unwrap();
-    (copy, port)
+    port
 }
 
 /// The addresses of the `OVERLAPPED`s that were queued to `port`.
@@ -74,7 +79,8 @@ const NOTHING: Vec<usize> = Vec::new();
 fn a_blocking_read_tells_another_port_nothing() {
     ends_in_time(|| {
         let (sender, receiver) = channel().unwrap();
-        let (_copy, port) = tie(&receiver);
+        let copy = second_handle(&receiver);
+        let port = tie(&copy);
         sender.send(b"here", vec![], vec![]).unwrap();
         assert_eq!(receiver.recv().unwrap().data, b"here");
         assert_eq!(queued(&port), NOTHING);
@@ -85,7 +91,8 @@ fn a_blocking_read_tells_another_port_nothing() {
 fn a_read_that_is_given_up_tells_another_port_nothing() {
     ends_in_time(|| {
         let (_sender, receiver) = channel().unwrap();
-        let (_copy, port) = tie(&receiver);
+        let copy = second_handle(&receiver);
+        let port = tie(&copy);
         assert!(receiver
             .try_recv_timeout(Duration::from_millis(10))
             .is_err());
@@ -101,8 +108,9 @@ fn a_read_that_is_given_up_tells_another_port_nothing() {
 fn a_read_tells_a_port_that_is_tied_after_it_began_nothing() {
     ends_in_time(|| {
         let (sender, receiver) = channel().unwrap();
+        let copy = second_handle(&receiver);
         assert!(receiver.try_recv().is_err());
-        let (_copy, port) = tie(&receiver);
+        let port = tie(&copy);
         sender.send(b"late", vec![], vec![]).unwrap();
         assert_eq!(receiver.recv().unwrap().data, b"late");
         assert_eq!(queued(&port), NOTHING);
@@ -114,7 +122,8 @@ fn a_read_tells_a_port_that_is_tied_after_it_began_nothing() {
 fn the_read_of_a_large_message_tells_another_port_nothing() {
     ends_in_time(|| {
         let (sender, receiver) = channel().unwrap();
-        let (_copy, port) = tie(&receiver);
+        let copy = second_handle(&receiver);
+        let port = tie(&copy);
         let data = vec![7; 1000];
         write_buf(&sender.handle, &data, AtomicMode::Atomic).unwrap();
         assert_eq!(receiver.recv_raw(data.len()).unwrap(), data);
