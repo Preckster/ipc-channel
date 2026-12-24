@@ -8,16 +8,25 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`,
-// `receiver-refused` and `unfinished-message`.
+// `receiver-refused`, `unfinished-message` and `callback-panic`.
 
 //! Routers allow converting IPC channels to crossbeam channels.
 //! The [RouterProxy] provides various methods to register
 //! `IpcReceiver<T>`s. The router will then either call the appropriate callback or route the
 //! message to a crossbeam `Sender<T>` or `Receiver<T>`. You should use the global `ROUTER` to
 //! access the `RouterProxy` methods (via `ROUTER`'s `Deref` for `RouterProxy`.
+//!
+//! A callback that panics does not end the router. The router catches the panic, says so on
+//! standard error, drops that route's callback and never calls it again; the other routes go on.
+//! The route's receiver stays open, and what arrives on it is dropped unread. With
+//! `PRECK_IPC_ROUTER_PANIC=abort` in the environment when a router is made, the process is
+//! ended instead, after the same line, so that a test run cannot pass over the fault. A program
+//! built with `panic = "abort"` ends at the panic itself, and nothing is caught.
 
+use std::any::Any;
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -58,6 +67,12 @@ impl RouterProxy {
     /// Like [new](RouterProxy::new), but an error, and not a panic, if the router cannot be
     /// made: a process at its limit on open descriptors.
     pub fn try_new() -> io::Result<RouterProxy> {
+        let abort_at_panic =
+            std::env::var_os("PRECK_IPC_ROUTER_PANIC").is_some_and(|value| value == "abort");
+        RouterProxy::start(abort_at_panic)
+    }
+
+    fn start(abort_at_panic: bool) -> io::Result<RouterProxy> {
         // Router acts like a receiver, running in its own thread with both
         // receiver ends.
         // Router proxy takes both sending ends.
@@ -70,6 +85,7 @@ impl RouterProxy {
             .name("router-proxy".to_string())
             .spawn(move || match Router::new(msg_receiver, wakeup_receiver) {
                 Ok(mut router) => {
+                    router.abort_at_panic = abort_at_panic;
                     let _ = ready_sender.send(Ok(()));
                     router.run();
                 },
@@ -92,7 +108,7 @@ impl RouterProxy {
     /// to the router.
     ///
     /// The `callback` is dropped when `receiver`'s channel disconnects.
-    fn add_route(&self, receiver: OpaqueIpcReceiver, group: Group, callback: RouterHandler) {
+    fn add_route(&self, receiver: OpaqueIpcReceiver, group: Group, route: Route) {
         let comm = self.comm.lock().unwrap();
 
         if comm.shutdown {
@@ -100,7 +116,7 @@ impl RouterProxy {
         }
 
         comm.msg_sender
-            .send(RouterMsg::AddRoute(receiver, group, callback))
+            .send(RouterMsg::AddRoute(receiver, group, route))
             .unwrap();
         comm.wakeup_sender.send(()).unwrap();
     }
@@ -135,7 +151,10 @@ impl RouterProxy {
         self.add_route(
             receiver.to_opaque(),
             group,
-            RouterHandler::Multi(Box::new(modified_callback)),
+            Route {
+                message_type: std::any::type_name::<T>(),
+                handler: RouterHandler::Multi(Box::new(modified_callback)),
+            },
         );
     }
 
@@ -157,7 +176,10 @@ impl RouterProxy {
         self.add_route(
             receiver.to_opaque(),
             Group::default(),
-            RouterHandler::Once(Some(Box::new(modified_callback))),
+            Route {
+                message_type: std::any::type_name::<T>(),
+                handler: RouterHandler::Once(Some(Box::new(modified_callback))),
+            },
         );
     }
 
@@ -242,7 +264,9 @@ struct Router {
     /// Set of all receivers which have been registered for us to select on.
     ipc_receiver_set: IpcReceiverSet,
     /// Maps ids to their handler functions.
-    handlers: HashMap<u64, RouterHandler>,
+    handlers: HashMap<u64, Route>,
+    /// End the process at a callback's panic, after the line about it (for test runs).
+    abort_at_panic: bool,
 }
 
 impl Router {
@@ -257,6 +281,7 @@ impl Router {
             msg_wakeup_id,
             ipc_receiver_set,
             handlers: HashMap::new(),
+            abort_at_panic: false,
         })
     }
 
@@ -283,12 +308,12 @@ impl Router {
                     // channel.
                     IpcSelectionResult::MessageReceived(id, _) if id == self.msg_wakeup_id => {
                         match self.msg_receiver.recv().unwrap() {
-                            RouterMsg::AddRoute(receiver, group, handler) => {
+                            RouterMsg::AddRoute(receiver, group, route) => {
                                 let new_receiver_id = self
                                     .ipc_receiver_set
                                     .add_opaque_in_group(receiver, group)
                                     .unwrap();
-                                self.handlers.insert(new_receiver_id, handler);
+                                self.handlers.insert(new_receiver_id, route);
                             },
                             RouterMsg::Shutdown(sender) => {
                                 sender
@@ -300,25 +325,65 @@ impl Router {
                     },
                     // Event from one of our registered receivers, call callback.
                     IpcSelectionResult::MessageReceived(id, message) => {
-                        match self.handlers.get_mut(&id).unwrap() {
-                            RouterHandler::Once(handler) => {
-                                if let Some(handler) = handler.take() {
-                                    (handler)(message);
-                                }
-                            },
-                            RouterHandler::Multi(ref mut handler) => {
-                                (handler)(message);
-                            },
-                        }
+                        self.call(id, message);
                     },
                     IpcSelectionResult::ChannelClosed(id) if id == self.msg_wakeup_id => {
                         panic!("the router's wake-up channel cannot be read; every route has ended")
                     },
                     IpcSelectionResult::ChannelClosed(id) => {
-                        let _ = self.handlers.remove(&id).unwrap();
+                        let route = self.handlers.remove(&id).unwrap();
+                        // Dropping the callback runs the drop of what it holds.
+                        self.catch(route.message_type, move || drop(route.handler));
                     },
                 }
             }
+        }
+    }
+
+    /// Call the callback of route `id`. If it panics, it is dropped and never called again.
+    fn call(&mut self, id: u64, message: IpcMessage) {
+        let route = self.handlers.get_mut(&id).unwrap();
+        let message_type = route.message_type;
+        // Nothing of the router's own is in reach of the callback, and a callback that
+        // panicked is not called again. What it shares with others is for its owner to check.
+        let called = panic::catch_unwind(AssertUnwindSafe(|| match &mut route.handler {
+            RouterHandler::Once(handler) => {
+                if let Some(handler) = handler.take() {
+                    (handler)(message);
+                }
+            },
+            RouterHandler::Multi(handler) => (handler)(message),
+            // The message is dropped unread.
+            RouterHandler::Panicked => {},
+        }));
+        if let Err(panic) = called {
+            let handler = std::mem::replace(&mut route.handler, RouterHandler::Panicked);
+            self.report_panic(message_type, &*panic);
+            self.catch(message_type, move || drop(handler));
+        }
+    }
+
+    /// Run `run`, a part of the callback of a route for `message_type`, and catch its panic.
+    fn catch(&self, message_type: &str, run: impl FnOnce()) {
+        if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(run)) {
+            self.report_panic(message_type, &*panic);
+        }
+    }
+
+    fn report_panic(&self, message_type: &str, panic: &(dyn Any + Send)) {
+        let said = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("no message");
+        // Not `eprintln!`, which panics if standard error cannot be written.
+        let _ = writeln!(
+            io::stderr(),
+            "ipc-channel router: the callback of a route for {message_type} panicked: {said}. \
+             The callback is dropped and the other routes go on."
+        );
+        if self.abort_at_panic {
+            std::process::abort();
         }
     }
 }
@@ -326,7 +391,7 @@ impl Router {
 enum RouterMsg {
     /// Register the receiver OpaqueIpcReceiver for listening for events on.
     /// When a message comes from this receiver, call RouterHandler.
-    AddRoute(OpaqueIpcReceiver, Group, RouterHandler),
+    AddRoute(OpaqueIpcReceiver, Group, Route),
     /// Shutdown the router, providing a sender to send an acknowledgement.
     Shutdown(Sender<()>),
 }
@@ -337,9 +402,17 @@ pub type RouterMultiHandler = Box<dyn FnMut(IpcMessage) + Send>;
 /// Function to call the first time that a message is received from the corresponding receiver.
 pub type RouterOneShotHandler = Box<dyn FnOnce(IpcMessage) + Send>;
 
+struct Route {
+    /// For the line about a panic: it tells the routes apart.
+    message_type: &'static str,
+    handler: RouterHandler,
+}
+
 enum RouterHandler {
     Once(Option<RouterOneShotHandler>),
     Multi(RouterMultiHandler),
+    /// The callback panicked. The receiver stays in the set, which cannot let go of one.
+    Panicked,
 }
 
 /// Like [RouterMultiHandler] but includes the type that will be passed to the callback
