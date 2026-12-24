@@ -993,17 +993,10 @@ impl MessageReader {
                 timeout,
                 false,
             );
+            // The event is not reset here. A read that ends after the wait has given up has
+            // set it, and whoever fetches that read next would wait for it for ever.
             #[cfg(test)]
             tests::after_read_wait();
-            let _ = windows::Win32::System::Threading::ResetEvent(
-                self.r#async
-                    .as_mut()
-                    .unwrap()
-                    .alias_mut()
-                    .ov
-                    .deref_mut()
-                    .hEvent,
-            );
             let io_result = if result.is_err() {
                 let err = GetLastError();
                 if blocking_mode != BlockingMode::Blocking && err == ERROR_IO_INCOMPLETE {
