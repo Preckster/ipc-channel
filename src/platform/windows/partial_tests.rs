@@ -309,6 +309,56 @@ fn a_held_channel_is_read_when_a_message_of_its_group_expires() {
     assert_eq!(set.kept.unfinished.len(), MOST_OF_A_GROUP - 1);
 }
 
+/// A channel that waited for its group is read before the channel whose message has just ended,
+/// or a channel with one large message behind another would keep its group full.
+#[test]
+fn a_held_channel_comes_before_the_channel_that_has_just_been_freed() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let (first, first_id) = member(&mut set, 1);
+    let rest = begin(&first, 2);
+    assert!(all_within(&mut set, Duration::from_millis(10)).is_empty());
+    let mut kept = Vec::new();
+    for _ in 1..MOST_OF_A_GROUP {
+        let (sender, _) = member(&mut set, 1);
+        kept.push((begin(&sender, 2), sender));
+        assert!(all_within(&mut set, Duration::from_millis(10)).is_empty());
+    }
+    // A second large message waits in the first channel.
+    let _second = begin(&first, 2);
+    let (waiting, waiting_id) = member(&mut set, 1);
+    waiting.send(b"held", vec![], vec![]).unwrap();
+    assert!(all_within(&mut set, Duration::from_millis(50)).is_empty());
+    assert_eq!(held(&set), 1);
+    assert!(write(&rest, b"az"));
+    assert_eq!(
+        take(&mut set, 2),
+        [whole(first_id, b"az"), whole(waiting_id, b"held")]
+    );
+}
+
+/// The data of an unfinished message wakes a set that waits for nothing else.
+#[test]
+fn data_that_arrives_wakes_a_set_that_waits() {
+    let (done, finished) = mpsc::channel();
+    // A set cannot move between threads.
+    thread::spawn(move || {
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        // No time limit would wake it.
+        set.stall_limit = None;
+        let (a, a_id) = member(&mut set, 0);
+        let rest = begin(&a, 2);
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            assert!(write(&rest, b"az"));
+            rest
+        });
+        let got = events(set.select().unwrap());
+        drop(writer.join().unwrap());
+        done.send(got == [whole(a_id, b"az")])
+    });
+    assert!(finished.recv_timeout(PATIENCE).unwrap());
+}
+
 /// What waited in a channel behind its unfinished message comes before what was sent later on
 /// another channel, although nothing read the channel meanwhile.
 #[test]
@@ -660,6 +710,8 @@ fn a_pipe_that_the_set_cannot_read_ends_its_message_only() {
     let event = WinHandle::new(unsafe { CreateEventA(None, false, false, None) }.unwrap());
 
     let mut set = OsIpcReceiverSet::new().unwrap();
+    // The message ends because its pipe is refused, not because it stands still.
+    set.stall_limit = None;
     let (a, a_id) = member(&mut set, 0);
     for pipe in [tied, event] {
         announce(&a, 6, &[], pipe);
