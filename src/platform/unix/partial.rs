@@ -11,7 +11,7 @@
 //! sender leaves it standing. Topic `unfinished-message`.
 
 use super::*;
-use crate::platform::unfinished::{over_the_bounds, Stall, MOST_IN_A_SET};
+use crate::platform::unfinished::{over_the_bounds, Stall, MOST_IN_A_SET, MOST_OF_A_GROUP};
 use std::collections::VecDeque;
 use std::io::Write;
 
@@ -185,7 +185,7 @@ impl OsIpcReceiverSet {
         // The unfinished messages first: one whose `send` has returned is then complete before
         // anything is read that was sent after it.
         self.read_unfinished(&mut turn);
-        turn.read_freed_first();
+        self.read_what_can_go_on(&mut turn);
         turn.work
             .extend(self.events.iter().map(|event| Work::Read(event.token())));
         self.work_off(&mut turn);
@@ -202,9 +202,33 @@ impl OsIpcReceiverSet {
                 self.give_up(token, "it stood still", &mut turn);
             }
         }
-        turn.read_freed_first();
+        self.read_what_can_go_on(&mut turn);
         self.work_off(&mut turn);
         turn.results
+    }
+
+    /// Put first what an ended message lets the set read: the channel of the message itself,
+    /// and before it the channels that were held back for its group, which have waited longer.
+    fn read_what_can_go_on(&mut self, turn: &mut Turn) {
+        turn.read_freed_first();
+        for index in (0..self.held.len()).rev() {
+            let token = self.held[index];
+            if !self.group_is_full(self.pollfds[&token].group) {
+                // Should the first of them fill the group again, `read_next` holds the
+                // others again, in the same order.
+                turn.work.push_front(Work::Read(token));
+                self.held.remove(index);
+            }
+        }
+    }
+
+    /// Whether `group` has as many unfinished messages as it may.
+    fn group_is_full(&self, group: Group) -> bool {
+        self.waiting
+            .iter()
+            .filter(|token| self.pollfds[*token].group == group)
+            .count()
+            >= MOST_OF_A_GROUP
     }
 
     fn work_off(&mut self, turn: &mut Turn) {
@@ -289,14 +313,24 @@ impl OsIpcReceiverSet {
         if entry.unfinished.is_some() {
             return;
         }
-        let (fd, id) = (entry.fd, entry.id);
+        let (fd, id, group) = (entry.fd, entry.id, entry.group);
+        // Nor while its group has as many unfinished messages as it may: what comes next may
+        // be one more, and a first fragment cannot be put back. No event will tell again.
+        if self.group_is_full(group) {
+            if !self.held.contains(&token) {
+                self.held.push(token);
+            }
+            return;
+        }
+        // An event can bring a held channel here before `read_what_can_go_on` does.
+        self.held.retain(|&held| held != token);
         let result = match recv_first(fd, BlockingMode::Nonblocking) {
             Ok(First::Whole(message)) => OsIpcSelectionResult::DataReceived(id, message),
             Ok(First::Part(partial)) => {
                 self.park(token, partial);
                 let Some(message) = self.advance(token, self.most_at_first, turn) else {
                     // The bounds may have dropped messages.
-                    turn.read_freed_first();
+                    self.read_what_can_go_on(turn);
                     return;
                 };
                 OsIpcSelectionResult::DataReceived(id, message)
@@ -320,7 +354,7 @@ impl OsIpcReceiverSet {
         turn.work.push_front(Work::Read(token));
         turn.work.push_front(Work::Give(result));
         self.read_unfinished(turn);
-        turn.read_freed_first();
+        self.read_what_can_go_on(turn);
     }
 
     fn deliver(&mut self, token: Token, message: IpcMessage, turn: &mut Turn) {

@@ -171,29 +171,167 @@ fn a_router_goes_on_past_an_unfinished_message() {
 fn a_router_counts_a_route_in_its_group() {
     let router = RouterProxy::new();
     let (sent, got) = mpsc::channel();
-    let mut kept = Vec::new();
-    // The first of them, and so the one that has stood still the longest, is of another group.
-    for route in 0..MOST_OF_A_GROUP + 2 {
-        let group = Group::new(if route == 0 { 6 } else { 5 });
+    let route = |number: usize, group: u64| {
         let (sender, receiver) = typed::<IpcReceiver<String>>();
         let sent = sent.clone();
         router.add_typed_route_in_group(
             receiver,
-            group,
+            Group::new(group),
             Box::new(move |message| {
-                let _ = sent.send((route, message.is_err()));
+                let _ = sent.send((number, message.ok()));
             }),
         );
-        let rest = begin(&sender, 1 << 20, b"a", &[]);
-        kept.push((sender, rest));
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(got.recv_timeout(SOON).unwrap(), (1, true));
+        sender
+    };
+    let kept: Vec<_> = (0..MOST_OF_A_GROUP)
+        .map(|number| {
+            let sender = route(number, 5);
+            (begin(&sender, 1 << 20, b"a", &[]), sender)
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    let same = route(100, 5);
+    let other = route(101, 6);
+    let message = postcard::to_stdvec("small").unwrap();
+    same.send(&message, vec![], vec![]).unwrap();
+    other.send(&message, vec![], vec![]).unwrap();
+    assert_eq!(
+        got.recv_timeout(SOON).unwrap(),
+        (101, Some("small".to_string()))
+    );
     assert!(got.recv_timeout(Duration::from_millis(200)).is_err());
+    drop(kept);
 }
 
-/// One group begins more messages than it may, then many groups more than the set may hold, and
-/// all of those keep trickling. A slow message of another group arrives whole.
+/// More messages than a group may have unfinished, all on their way at once: none is dropped.
+#[test]
+fn a_group_at_its_bound_gets_every_message_whole() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let mut kept = Vec::new();
+    for _ in 0..MOST_OF_A_GROUP + 1 {
+        let (sender, id) = member(&mut set, 1);
+        kept.push((begin(&sender, 2, b"a", &[]), sender, id));
+    }
+    assert!(all_within(&mut set, Duration::from_millis(100)).is_empty());
+    assert_eq!(set.waiting.len(), MOST_OF_A_GROUP);
+    assert_eq!(set.held.len(), 1);
+    // A held channel does not make the set wake without a wait, and is noted once however
+    // often its events come.
+    assert!(!set.more);
+    let (_, sender, _) = &kept[MOST_OF_A_GROUP];
+    sender.send(b"next", vec![], vec![]).unwrap();
+    assert!(all_within(&mut set, Duration::from_millis(100)).is_empty());
+    assert_eq!(set.held.len(), 1);
+    assert_ne!(set.poll_time(None), Some(Duration::ZERO));
+
+    for (rest, _, _) in &kept {
+        // The last of these was not taken yet: it waits in its channel's buffer.
+        assert!(write(rest, b"z"));
+    }
+    let mut got = take(&mut set, MOST_OF_A_GROUP + 2);
+    let last = kept[MOST_OF_A_GROUP].2;
+    let of_last: Vec<_> = got.iter().filter(|(id, _)| *id == last).cloned().collect();
+    assert_eq!(of_last, [whole(last, b"az"), whole(last, b"next")]);
+    got.sort();
+    let mut expected: Vec<Event> = kept.iter().map(|(_, _, id)| whole(*id, b"az")).collect();
+    expected.push(whole(last, b"next"));
+    expected.sort();
+    assert_eq!(got, expected);
+    assert!(set.held.is_empty());
+}
+
+#[test]
+fn large_messages_sent_at_once_by_one_group_all_arrive() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let data: Vec<u8> = (0..8 << 20).map(|i| (i % 251) as u8).collect();
+    let data = Arc::new(data);
+    let senders: Vec<_> = (0..MOST_OF_A_GROUP + 1)
+        .map(|_| {
+            let (sender, _) = member(&mut set, 1);
+            let data = data.clone();
+            thread::spawn(move || {
+                sender.send(&data, vec![], vec![]).unwrap();
+                sender
+            })
+        })
+        .collect();
+    let mut got = 0;
+    let start = Instant::now();
+    while got < MOST_OF_A_GROUP + 1 {
+        assert!(start.elapsed() < PATIENCE, "only {got}");
+        for (_, message) in set.try_select_timeout(SOON).map(events).unwrap_or_default() {
+            // No channel ends before all have sent: the senders are kept.
+            assert!(message.as_ref() == Some(&*data));
+            got += 1;
+        }
+    }
+    for sender in senders {
+        drop(sender.join().unwrap());
+    }
+}
+
+/// A group whose messages stand still gets its next one when the first of them is dropped, and
+/// another group does not wait at all.
+#[test]
+fn a_held_channel_is_read_when_a_message_of_its_group_expires() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.stall_limit = Some(Duration::from_millis(600));
+    let mut kept = Vec::new();
+    let mut ids = Vec::new();
+    let mut stall = |set: &mut OsIpcReceiverSet| {
+        let (sender, id) = member(set, 1);
+        kept.push((begin(&sender, 100, b"a", &[]), sender));
+        ids.push(id);
+        assert!(all_within(set, Duration::from_millis(10)).is_empty());
+    };
+    stall(&mut set);
+    thread::sleep(Duration::from_millis(500));
+    for _ in 1..MOST_OF_A_GROUP {
+        stall(&mut set);
+    }
+    let (ninth, ninth_id) = member(&mut set, 1);
+    let (other, other_id) = member(&mut set, 2);
+    ninth.send(b"ninth", vec![], vec![]).unwrap();
+    other.send(b"other", vec![], vec![]).unwrap();
+    assert_eq!(take(&mut set, 1), [whole(other_id, b"other")]);
+    // Nothing arrives that would wake the set.
+    assert_eq!(
+        events(set.select().unwrap()),
+        [unreadable(ids[0]), whole(ninth_id, b"ninth")]
+    );
+    assert_eq!(set.waiting.len(), MOST_OF_A_GROUP - 1);
+}
+
+/// The channel whose message has just ended does not take the place in its group before one
+/// that was held back.
+#[test]
+fn a_held_channel_comes_before_one_that_has_just_been_freed() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let mut kept = Vec::new();
+    for _ in 0..MOST_OF_A_GROUP {
+        let (sender, id) = member(&mut set, 1);
+        kept.push((begin(&sender, 2, b"a", &[]), sender, id));
+    }
+    let (held, _) = member(&mut set, 1);
+    assert!(all_within(&mut set, Duration::from_millis(50)).is_empty());
+    let _held_rest = begin(&held, 2, b"h", &[]);
+    assert!(all_within(&mut set, Duration::from_millis(50)).is_empty());
+    let (rest, sender, id) = &kept[0];
+    let _next_rest = begin(sender, 2, b"n", &[]);
+    assert!(write(rest, b"z"));
+    assert_eq!(take(&mut set, 1), [whole(*id, b"az")]);
+    assert_eq!(set.waiting.len(), MOST_OF_A_GROUP);
+    let freed = set
+        .pollfds
+        .iter()
+        .find(|(_, entry)| entry.id == *id)
+        .map(|(token, _)| *token)
+        .unwrap();
+    assert_eq!(set.held, [freed]);
+}
+
+/// One group begins more messages than it may have unfinished, then many groups more than the
+/// set may hold, and all of those keep trickling. A slow message of another group arrives whole.
 fn a_slow_message_survives(hostile_group: u64) {
     const LEN: usize = 32 << 20;
     let mut set = OsIpcReceiverSet::new().unwrap();
@@ -211,14 +349,13 @@ fn a_slow_message_survives(hostile_group: u64) {
         ids.push(id);
         id
     };
-    // One group by itself: the ninth pushes out the first.
-    let first = add(&mut set, hostile_group);
-    for _ in 1..MOST_OF_A_GROUP + 1 {
-        thread::sleep(Duration::from_millis(1));
+    // One group by itself: the ninth is held, and nothing is dropped.
+    for _ in 0..MOST_OF_A_GROUP + 1 {
         add(&mut set, hostile_group);
     }
-    assert_eq!(take(&mut set, 1), [unreadable(first)]);
-    // Seven more groups, and 9 more messages than the whole set may hold.
+    assert!(all_within(&mut set, Duration::from_millis(50)).is_empty());
+    assert_eq!(set.held.len(), 1);
+    // Seven more groups, and more messages than the whole set may hold.
     for group in 1..8 {
         for _ in 0..MOST_OF_A_GROUP {
             add(&mut set, hostile_group + group);
@@ -606,11 +743,12 @@ fn every_unfinished_message_is_read_before_a_freed_channel() {
 /// Set for the run of a test program that replaces its own standard error.
 const BROKEN_STDERR: &str = "PRECK_TEST_STDERR";
 
-/// Begin one message more than a group may, `drops` times over: each drops one.
+/// Begin `drops` messages that stand still, and wait until each is dropped.
 fn drop_messages(set: &mut OsIpcReceiverSet, drops: usize) -> Vec<(OsIpcSender, OsIpcSender)> {
-    let kept = (0..MOST_OF_A_GROUP + drops)
-        .map(|_| {
-            let (sender, _) = member(set, 0);
+    set.stall_limit = Some(Duration::from_millis(100));
+    let kept = (0..drops)
+        .map(|group| {
+            let (sender, _) = member(set, group as u64);
             (begin(&sender, 100, b"a", &[]), sender)
         })
         .collect();

@@ -532,6 +532,9 @@ pub struct OsIpcReceiverSet {
     events: Events,
     /// The channels with an unfinished message.
     waiting: Vec<Token>,
+    /// The channels that are not read while their group has as many unfinished messages as
+    /// it may, in the order in which they were to be read.
+    held: Vec<Token>,
     /// Whether there is something to read of which no event will tell.
     more: bool,
     stall_limit: Option<Duration>,
@@ -561,6 +564,7 @@ impl OsIpcReceiverSet {
             pollfds: HashMap::with_hasher(fx),
             events: Events::with_capacity(10),
             waiting: Vec::new(),
+            held: Vec::new(),
             more: false,
             stall_limit: stall_limit(),
             most_at_first: partial::MOST_AT_FIRST,
