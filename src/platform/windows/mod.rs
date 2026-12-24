@@ -62,7 +62,7 @@ use windows::{
                 ConnectNamedPipe, CreateNamedPipeA, GetNamedPipeServerProcessId,
                 PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
             },
-            Threading::{CreateEventA, GetCurrentProcess, ResetEvent, INFINITE},
+            Threading::{CreateEventA, GetCurrentProcess, INFINITE},
             IO::{
                 CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetOverlappedResultEx,
                 GetQueuedCompletionStatus, PostQueuedCompletionStatus, OVERLAPPED,
@@ -1012,15 +1012,10 @@ impl MessageReader {
                 timeout,
                 false,
             );
-            let _ = ResetEvent(
-                self.r#async
-                    .as_mut()
-                    .unwrap()
-                    .alias_mut()
-                    .ov
-                    .deref_mut()
-                    .hEvent,
-            );
+            // The event is not reset here. A read that ends after the wait has given up has
+            // set it, and whoever fetches that read next would wait for it for ever.
+            #[cfg(test)]
+            tests::after_read_wait();
             let io_result = if result.is_err() {
                 let err = GetLastError();
                 if blocking_mode != BlockingMode::Blocking && err == ERROR_IO_INCOMPLETE {
