@@ -42,11 +42,10 @@ use windows::{
         Foundation::{
             CloseHandle, CompareObjectHandles, DuplicateHandle, GetLastError,
             DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS,
-            ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
-            ERROR_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-            ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_NO_SYSTEM_RESOURCES,
-            ERROR_OUTOFMEMORY, ERROR_TOO_MANY_OPEN_FILES,
-            WAIT_TIMEOUT,
+            ERROR_BROKEN_PIPE, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE,
+            ERROR_IO_PENDING, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_NO_DATA,
+            ERROR_NO_SYSTEM_RESOURCES, ERROR_OUTOFMEMORY, ERROR_PIPE_CONNECTED,
+            ERROR_TOO_MANY_OPEN_FILES, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
             CreateFileA, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
@@ -1160,7 +1159,12 @@ impl MessageReader {
         assert!(self.read_buf.is_empty());
 
         if self.read_buf.try_reserve_exact(size).is_err() {
-            return Err(too_long("data").into());
+            // This process's own shortage, not the sender's: see `refused`.
+            return Err(WinError::new(
+                ERROR_NOT_ENOUGH_MEMORY.to_hresult(),
+                "no memory for the data of a message",
+            )
+            .into());
         }
         while self.read_buf.len() < size {
             // Because our handle is asynchronous, we have to do a two-part read --
