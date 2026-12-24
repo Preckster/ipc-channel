@@ -64,8 +64,9 @@ const MAX_FDS_IN_CMSG: u32 = 64;
 /// At most this many descriptors arrived of a message whose control data was cut, and nothing
 /// else: the buffer had room for more, so it is this process that could not take the rest. A
 /// sender can fill the buffer (with too many descriptors, or with control data that options on
-/// its socket add), and then the cut is its doing.
-const MOST_FDS_OF_A_CUT_OF_OURS: usize = MAX_FDS_IN_CMSG as usize - 4;
+/// its socket add), and then the cut is its doing. With `SO_PASSPIDFD` Linux adds a message
+/// after the descriptors, and drops it whole, with the cut marked, if 59 or 60 came.
+const MOST_FDS_OF_A_CUT_OF_OURS: usize = MAX_FDS_IN_CMSG as usize - 6;
 
 /// Whether `error` says that this process has no memory, or no room, left.
 fn is_out_of_room(error: &io::Error) -> bool {

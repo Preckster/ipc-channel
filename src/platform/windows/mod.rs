@@ -1158,15 +1158,20 @@ impl MessageReader {
     fn read_raw_sized(mut self, size: usize) -> Result<Vec<u8>, WinIpcError> {
         assert!(self.read_buf.is_empty());
 
-        if self.read_buf.try_reserve_exact(size).is_err() {
-            // This process's own shortage, not the sender's: see `refused`.
-            return Err(WinError::new(
-                ERROR_NOT_ENOUGH_MEMORY.to_hresult(),
-                "no memory for the data of a message",
-            )
-            .into());
-        }
         while self.read_buf.len() < size {
+            // Grows with what arrives, not with what the sender says is still to come.
+            let len = self.read_buf.len();
+            if self.read_buf.capacity() == len {
+                let more = len.max(PIPE_BUFFER_SIZE).min(size - len);
+                if self.read_buf.try_reserve_exact(more).is_err() {
+                    // This process's own shortage, not the sender's: see `refused`.
+                    return Err(WinError::new(
+                        ERROR_NOT_ENOUGH_MEMORY.to_hresult(),
+                        "no memory for the data of a message",
+                    )
+                    .into());
+                }
+            }
             // Because our handle is asynchronous, we have to do a two-part read --
             // first issue the operation, then wait for its completion.
             match self.start_read() {
@@ -2298,7 +2303,10 @@ impl OsIpcSharedMemory {
 
     fn from_handle(handle: WinHandle, length: usize) -> Result<OsIpcSharedMemory, WinError> {
         unsafe {
-            let address = MapViewOfFile(handle.as_raw(), FILE_MAP_ALL_ACCESS, 0, 0, 0);
+            // As long as stated and no longer: a section can be far larger than what its
+            // sender says. A length of 0 would map all of it.
+            let address =
+                MapViewOfFile(handle.as_raw(), FILE_MAP_ALL_ACCESS, 0, 0, length.max(1));
             if address.Value.is_null() {
                 return Err(WinError::from_thread());
             }

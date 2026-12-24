@@ -118,7 +118,8 @@ impl Partial {
                     match error.kind() {
                         io::ErrorKind::Interrupted => {},
                         io::ErrorKind::WouldBlock => return Step::Empty,
-                        _ if is_out_of_room(&error) => return Step::NoRoom,
+                        // The socket is the sender's choice, and so is the error: not
+                        // even "no room" says anything of this process.
                         _ => return Step::Broken,
                     }
                 },
@@ -132,14 +133,6 @@ impl Partial {
 
     /// Wait for the whole message, as a receiver that is read by itself does.
     pub(super) fn read_to_the_end(mut self) -> IpcMessage {
-        // All of it at once: there is one such message for each thread that waits.
-        if self
-            .buffer
-            .try_reserve_exact(self.total - self.buffer.len())
-            .is_err()
-        {
-            return IpcMessage::untaken();
-        }
         loop {
             match self.read(0) {
                 Step::More => {},
