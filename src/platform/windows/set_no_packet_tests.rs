@@ -11,18 +11,28 @@
 //! and not a second one from the end.
 
 use super::ends_in_time;
-use crate::platform::windows::{channel, OsIpcReceiverSet, OsIpcSelectionResult};
+use crate::platform::windows::{channel, OsIpcReceiverSet, OsIpcSelectionResult, OWN_PACKET};
 
 /// How long a test looks for a further packet, in milliseconds.
 const QUIET: u32 = 200;
 
-/// How many packets the port of `set` holds, and takes them.
-fn packets(set: &OsIpcReceiverSet) -> usize {
-    let mut count = 0;
-    while set.next_packet(QUIET).is_ok() {
-        count += 1;
+/// How many packets the port of `set` holds: those of reads, and those that the set has posted
+/// itself. Takes them.
+fn all_packets(set: &OsIpcReceiverSet) -> (usize, usize) {
+    let (mut of_reads, mut own) = (0, 0);
+    while let Ok((key, _)) = set.next_packet(QUIET) {
+        if key == OWN_PACKET {
+            own += 1;
+        } else {
+            of_reads += 1;
+        }
     }
-    count
+    (of_reads, own)
+}
+
+/// How many packets of reads the port of `set` holds, and takes them all.
+fn packets(set: &OsIpcReceiverSet) -> usize {
+    all_packets(set).0
 }
 
 #[test]
@@ -44,7 +54,8 @@ fn a_read_in_a_set_that_ends_at_once_queues_one_packet() {
         sender.send(b"early", vec![], vec![]).unwrap();
         let mut set = OsIpcReceiverSet::new().unwrap();
         set.add(receiver).unwrap();
-        assert_eq!(packets(&set), 1);
+        // One of the read, and one of the set's own.
+        assert_eq!(all_packets(&set), (1, 1));
     });
 }
 

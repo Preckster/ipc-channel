@@ -826,9 +826,9 @@ impl MessageReader {
                 // `ReadFile` would return `false`, and the error code
                 // would be `ERROR_IO_PENDING`.  But in some situations,
                 // `ReadFile` can complete synchronously (returns `true`).
-                // Its result is then fetched like any other. In a set, no
-                // completion packet need come for it: see
-                // `OsIpcReceiverSet::keep()`.
+                // Its result is then fetched like any other. In a set,
+                // `OsIpcReceiverSet::keep()` posts a packet of its own for
+                // such a read, beside the one of the wait.
                 Ok(_) => Ok(()),
                 Err(err) => {
                     if err == ERROR_IO_PENDING.to_hresult() {
@@ -1733,15 +1733,16 @@ impl OsIpcReceiverSet {
 
     /// Put a reader into the set, or back into it, once its next read has begun.
     ///
-    /// The wait of a read queues its packet when the read ends, also when that is as soon as
-    /// it began. No packet comes for bytes that were in the buffer when the receiver was added,
-    /// so the set posts one of its own for such a reader. The IOCP hands out its packets in the
+    /// The wait of a read queues its packet when the read ends. No packet comes for bytes that
+    /// were in the buffer when the receiver was added, so the set posts one of its own for such
+    /// a reader, and also for a read that has ended already: of two packets for one read, the
+    /// second is passed over (topic `packet-is-a-hint`). The IOCP hands out its packets in the
     /// order in which they came, so messages of different channels are reported in the order in
     /// which they came, and a busy channel does not keep the others waiting.
     ///
     /// With an error the reader stays with the caller, and no read of it is in flight.
     fn keep(&mut self, reader: &mut MessageReader) -> Result<(), WinIpcError> {
-        if reader.r#async.is_none() {
+        if reader.r#async.is_none() || reader.end_of_read().is_some() {
             let number = self.next_own_packet;
             self.next_own_packet = number.wrapping_add(1);
             let posted = unsafe {
@@ -1753,6 +1754,7 @@ impl OsIpcReceiverSet {
                 )
             };
             if let Err(err) = posted {
+                let _ = reader.conclude_ended_read();
                 return Err(err.into());
             }
             reader.own_packet = Some(number);
