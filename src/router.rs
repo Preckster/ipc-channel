@@ -7,7 +7,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 //
-// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`,
 // `receiver-refused` and `unfinished-message`.
 
 //! Routers allow converting IPC channels to crossbeam channels.

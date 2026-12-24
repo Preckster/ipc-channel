@@ -9,6 +9,7 @@
 //! A message of which only a part arrives: it holds its own channel, and nothing else in a set
 //! or a router. The sender here writes the packets itself. Topic `unfinished-message`.
 
+use super::partial::MOST_DROPS_WRITTEN;
 use super::untrusted_tests::{send_first, send_packet, typed};
 use super::*;
 use crate::ipc::{self, IpcReceiver};
@@ -535,4 +536,126 @@ fn a_receiver_read_by_itself_waits_for_the_whole_message() {
     // A first fragment that is no message is refused as before.
     send_packet(&sender, b"x", &[]);
     assert!(receiver.recv().unwrap().to::<()>().is_err());
+}
+
+/// The same, when the later message is one of two fragments that is complete at once.
+#[test]
+fn a_later_message_of_two_fragments_waits_for_what_is_left() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.most_at_first = 1;
+    let (a, a_id) = member(&mut set, 0);
+    let (b, b_id) = member(&mut set, 0);
+    let rest = begin(&a, 3, b"a", &[]);
+    assert!(write(&rest, b"b"));
+    assert!(write(&rest, b"c"));
+    let later = begin(&b, 2, b"B", &[]);
+    assert!(write(&later, b"C"));
+    assert_eq!(take(&mut set, 2), [whole(a_id, b"abc"), whole(b_id, b"BC")]);
+}
+
+#[test]
+fn the_end_of_a_channel_waits_for_what_is_left() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.most_at_first = 1;
+    let (a, a_id) = member(&mut set, 0);
+    let (b, b_id) = member(&mut set, 0);
+    let rest = begin(&a, 3, b"a", &[]);
+    assert!(write(&rest, b"b"));
+    assert!(write(&rest, b"c"));
+    drop(b);
+    assert_eq!(take(&mut set, 2), [whole(a_id, b"abc"), (b_id, None)]);
+}
+
+/// Two unfinished messages end in the same pass: both are read before the channel of the first
+/// is read further.
+#[test]
+fn every_unfinished_message_is_read_before_a_freed_channel() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.most_reads = 1;
+    let (x, x_id) = member(&mut set, 0);
+    let (y, y_id) = member(&mut set, 0);
+    let (z, z_id) = member(&mut set, 0);
+    let mut parked = |sender: &OsIpcSender, data: &[u8], count| {
+        let rest = begin(sender, 3, data, &[]);
+        let start = Instant::now();
+        while set.waiting.len() < count {
+            assert!(start.elapsed() < PATIENCE);
+            assert!(all_within(&mut set, Duration::from_millis(10)).is_empty());
+        }
+        rest
+    };
+    let x_rest = parked(&x, b"u", 1);
+    let y_rest = parked(&y, b"m", 2);
+    for rest in [&x_rest, &y_rest] {
+        assert!(write(rest, b"1"));
+        assert!(write(rest, b"2"));
+    }
+    x.send(b"n", vec![], vec![]).unwrap();
+    z.send(b"w", vec![], vec![]).unwrap();
+    assert_eq!(
+        take(&mut set, 4),
+        [
+            whole(x_id, b"u12"),
+            whole(y_id, b"m12"),
+            whole(x_id, b"n"),
+            whole(z_id, b"w")
+        ]
+    );
+}
+
+/// Set for the run of a test program that replaces its own standard error.
+const BROKEN_STDERR: &str = "PRECK_TEST_STDERR";
+
+/// Begin one message more than a group may, `drops` times over: each drops one.
+fn drop_messages(set: &mut OsIpcReceiverSet, drops: usize) -> Vec<(OsIpcSender, OsIpcSender)> {
+    let kept = (0..MOST_OF_A_GROUP + drops)
+        .map(|_| {
+            let (sender, _) = member(set, 0);
+            (begin(&sender, 100, b"a", &[]), sender)
+        })
+        .collect();
+    let dropped = take(set, drops);
+    assert!(dropped.iter().all(|(_, data)| data == &Some(Vec::new())));
+    kept
+}
+
+/// A drop is written to standard error a few times only, and a standard error that cannot be
+/// written to ends nothing. In a process of its own, because it replaces descriptor 2.
+#[test]
+fn the_line_about_a_drop_cannot_end_the_set() {
+    if std::env::var_os(BROKEN_STDERR).is_none() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::the_line_about_a_drop_cannot_end_the_set");
+        // `--nocapture`: the test harness would take what `eprintln!` writes.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(BROKEN_STDERR, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
+    let mut ends = [0; 2];
+    unsafe {
+        assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+        assert_eq!(libc::dup2(ends[1], 2), 2);
+        assert_eq!(libc::fcntl(ends[0], libc::F_SETFL, libc::O_NONBLOCK), 0);
+    }
+
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let _kept = drop_messages(&mut set, MOST_DROPS_WRITTEN as usize + 2);
+    let mut written = vec![0u8; 1 << 16];
+    let len = unsafe { libc::read(ends[0], written.as_mut_ptr() as *mut c_void, written.len()) };
+    assert!(len > 0);
+    let lines = String::from_utf8_lossy(&written[..len as usize])
+        .matches("was dropped")
+        .count();
+    assert_eq!(lines, MOST_DROPS_WRITTEN as usize);
+
+    // Now nobody reads it: a write fails.
+    unsafe { libc::close(ends[0]) };
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let _more = drop_messages(&mut set, 1);
 }

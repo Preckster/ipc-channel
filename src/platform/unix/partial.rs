@@ -13,10 +13,15 @@
 use super::*;
 use crate::platform::unfinished::{over_the_bounds, Stall, MOST_IN_A_SET};
 use std::collections::VecDeque;
+use std::io::Write;
 
 /// The most bytes that a set reads of a message whose first fragment it has just taken, before
 /// it looks at anything else.
 pub(super) const MOST_AT_FIRST: usize = 4 << 20;
+
+/// The most dropped messages of a set that are written to standard error: the lines must not
+/// fill a pipe by themselves.
+pub(super) const MOST_DROPS_WRITTEN: u32 = 10;
 
 #[derive(Debug)]
 pub(super) struct Partial {
@@ -127,11 +132,31 @@ pub(super) struct Unfinished {
     watched: bool,
 }
 
-/// The turn of a set: what it has collected, and the channels that it has still to read.
+/// What a set has still to do in its turn.
+enum Work {
+    /// Take the next thing from the channel of this token.
+    Read(Token),
+    /// Put this into the results. It waits until what stands before it in the list is done.
+    Give(OsIpcSelectionResult),
+}
+
+/// The turn of a set: what it has collected, and what it has still to do. The list is worked
+/// off from its front, in a loop: the senders decide how long it gets.
 #[derive(Default)]
 struct Turn {
     results: Vec<OsIpcSelectionResult>,
-    channels: VecDeque<Token>,
+    /// The channels whose unfinished message has just ended. They are read before anything
+    /// else: what waited behind that message was sent before what the set holds now.
+    freed: Vec<Token>,
+    work: VecDeque<Work>,
+}
+
+impl Turn {
+    fn read_freed_first(&mut self) {
+        for token in self.freed.drain(..).rev() {
+            self.work.push_front(Work::Read(token));
+        }
+    }
 }
 
 impl OsIpcReceiverSet {
@@ -159,12 +184,11 @@ impl OsIpcReceiverSet {
         self.more = false;
         // The unfinished messages first: one whose `send` has returned is then complete before
         // anything is read that was sent after it.
-        self.read_unfinished(&mut turn, false);
-        turn.channels
-            .extend(self.events.iter().map(|event| event.token()));
-        while let Some(token) = turn.channels.pop_front() {
-            self.drain(token, &mut turn, true);
-        }
+        self.read_unfinished(&mut turn);
+        turn.read_freed_first();
+        turn.work
+            .extend(self.events.iter().map(|event| Work::Read(event.token())));
+        self.work_off(&mut turn);
         // Only now, after everything has been read, is a message known to stand still.
         let now = Instant::now();
         let limit = self.stall_limit;
@@ -178,36 +202,38 @@ impl OsIpcReceiverSet {
                 self.give_up(token, "it stood still", &mut turn);
             }
         }
-        while let Some(token) = turn.channels.pop_front() {
-            self.drain(token, &mut turn, true);
-        }
+        turn.read_freed_first();
+        self.work_off(&mut turn);
         turn.results
     }
 
-    /// Read every unfinished message as far as it goes. With `at_once`, the channel of one that
-    /// is complete is read here and now, else it joins the turn's list.
-    fn read_unfinished(&mut self, turn: &mut Turn, at_once: bool) {
+    fn work_off(&mut self, turn: &mut Turn) {
+        while let Some(work) = turn.work.pop_front() {
+            match work {
+                Work::Read(token) => self.read_next(token, turn),
+                Work::Give(result) => turn.results.push(result),
+            }
+        }
+    }
+
+    /// Read every unfinished message as far as it goes. One that is complete goes into the
+    /// results, and its channel is free again.
+    fn read_unfinished(&mut self, turn: &mut Turn) {
         for token in self.waiting.clone() {
-            if self.advance(token, usize::MAX, turn) {
-                if at_once {
-                    self.drain(token, turn, false);
-                } else {
-                    turn.channels.push_back(token);
-                }
+            if let Some(message) = self.advance(token, usize::MAX, turn) {
+                self.deliver(token, message, turn);
+                turn.freed.push(token);
             }
         }
     }
 
     /// Read the unfinished message of `token` until nothing is there, it has ended, or `most`
-    /// bytes have been read. Says whether it has ended, and so whether its channel can be read.
-    fn advance(&mut self, token: Token, most: usize, turn: &mut Turn) -> bool {
-        let Some(unfinished) = self
+    /// bytes have been read. Gives the message if it has ended.
+    fn advance(&mut self, token: Token, most: usize, turn: &mut Turn) -> Option<IpcMessage> {
+        let unfinished = self
             .pollfds
             .get_mut(&token)
-            .and_then(|entry| entry.unfinished.as_mut())
-        else {
-            return false;
-        };
+            .and_then(|entry| entry.unfinished.as_mut())?;
         let start = unfinished.partial.buffer.len();
         let mut reads = 0;
         let step = loop {
@@ -222,15 +248,10 @@ impl OsIpcReceiverSet {
             }
         };
         match step {
-            Step::Complete => {
-                let unfinished = self.take_unfinished(token);
-                self.deliver(token, unfinished.partial.message(), turn);
-                true
-            },
+            Step::Complete => Some(self.take_unfinished(token).partial.message()),
             Step::Broken => {
                 self.take_unfinished(token);
-                self.deliver(token, IpcMessage::unreadable(), turn);
-                true
+                Some(IpcMessage::unreadable())
             },
             Step::More | Step::Empty => {
                 if matches!(step, Step::More) {
@@ -246,66 +267,63 @@ impl OsIpcReceiverSet {
                         .is_err()
                     {
                         self.give_up(token, "it cannot be watched", turn);
-                        turn.channels.push_back(token);
-                        return false;
+                        return None;
                     }
                     unfinished.watched = true;
                 }
                 self.keep_the_bounds(turn);
-                false
+                None
             },
         }
     }
 
-    /// Read every message that has arrived on the channel of `token`, as far as the first one
-    /// that is unfinished.
-    fn drain(&mut self, token: Token, turn: &mut Turn, look_at_unfinished: bool) {
-        loop {
-            // Not there: the event of a dedicated channel, or of one that has ended.
-            let Some(entry) = self.pollfds.get(&token) else {
-                return;
-            };
-            // Nothing behind an unfinished message can be read: the order of a channel.
-            if entry.unfinished.is_some() {
-                return;
-            }
-            match recv_first(entry.fd, BlockingMode::Nonblocking) {
-                Ok(First::Whole(message)) => {
-                    // Whatever was sent before this message, on another channel, comes first.
-                    if look_at_unfinished {
-                        self.read_unfinished(turn, true);
-                    }
-                    self.deliver(token, message, turn);
-                },
-                Ok(First::Part(partial)) => {
-                    self.park(token, partial);
-                    if !self.advance(token, self.most_at_first, turn) {
-                        return;
-                    }
-                },
-                Err(UnixError::Errno(code)) if code == EWOULDBLOCK => {
-                    // We tried to read another message from the file descriptor and
-                    // it would have blocked, so we have exhausted all of the data
-                    // pending to read.
-                    return;
-                },
-                // Closed, or a descriptor that cannot be read at all: it is whatever its
-                // sender put into a message, and only its own place in the set ends.
-                Err(_) => {
-                    let entry = self.pollfds.remove(&token).unwrap();
-                    self.poll
-                        .registry()
-                        .deregister(&mut SourceFd(&entry.fd))
-                        .unwrap();
-                    unsafe {
-                        libc::close(entry.fd);
-                    }
-                    turn.results
-                        .push(OsIpcSelectionResult::ChannelClosed(entry.id));
-                    return;
-                },
-            }
+    /// Take the next thing from the channel of `token`, if there is one and no unfinished
+    /// message stands before it. Before it is given out, every unfinished message is read on:
+    /// what was sent before it, on another channel, comes first.
+    fn read_next(&mut self, token: Token, turn: &mut Turn) {
+        // Not there: the event of a dedicated channel, or of one that has ended.
+        let Some(entry) = self.pollfds.get(&token) else {
+            return;
+        };
+        // Nothing behind an unfinished message can be read: the order of a channel.
+        if entry.unfinished.is_some() {
+            return;
         }
+        let (fd, id) = (entry.fd, entry.id);
+        let result = match recv_first(fd, BlockingMode::Nonblocking) {
+            Ok(First::Whole(message)) => OsIpcSelectionResult::DataReceived(id, message),
+            Ok(First::Part(partial)) => {
+                self.park(token, partial);
+                let Some(message) = self.advance(token, self.most_at_first, turn) else {
+                    // The bounds may have dropped messages.
+                    turn.read_freed_first();
+                    return;
+                };
+                OsIpcSelectionResult::DataReceived(id, message)
+            },
+            // We tried to read another message from the file descriptor and it would have
+            // blocked, so we have exhausted all of the data pending to read.
+            Err(UnixError::Errno(code)) if code == EWOULDBLOCK => return,
+            // Closed, or a descriptor that cannot be read at all: it is whatever its sender
+            // put into a message, and only its own place in the set ends.
+            Err(_) => {
+                self.pollfds.remove(&token);
+                self.poll
+                    .registry()
+                    .deregister(&mut SourceFd(&fd))
+                    .unwrap();
+                unsafe {
+                    libc::close(fd);
+                }
+                OsIpcSelectionResult::ChannelClosed(id)
+            },
+        };
+        // In the order in which they are done: the channels that the next line frees, then
+        // this result, then what else its channel has.
+        turn.work.push_front(Work::Read(token));
+        turn.work.push_front(Work::Give(result));
+        self.read_unfinished(turn);
+        turn.read_freed_first();
     }
 
     fn deliver(&mut self, token: Token, message: IpcMessage, turn: &mut Turn) {
@@ -345,15 +363,20 @@ impl OsIpcReceiverSet {
     /// read, and its sender finds nobody who receives the rest.
     fn give_up(&mut self, token: Token, why: &str, turn: &mut Turn) {
         let unfinished = self.take_unfinished(token);
-        eprintln!(
-            "ipc-channel: a message of group {} was dropped with {} of {} bytes: {why}",
-            unfinished.stall.group.id(),
-            unfinished.partial.buffer.len(),
-            unfinished.partial.total,
-        );
+        if self.drops_written < MOST_DROPS_WRITTEN {
+            self.drops_written += 1;
+            // Not `eprintln!`, which panics when the write fails: this is the router's thread.
+            let _ = writeln!(
+                io::stderr(),
+                "ipc-channel: a message of group {} was dropped with {} of {} bytes: {why}",
+                unfinished.stall.group.id(),
+                unfinished.partial.buffer.len(),
+                unfinished.partial.total,
+            );
+        }
         drop(unfinished);
         self.deliver(token, IpcMessage::unreadable(), turn);
-        turn.channels.push_back(token);
+        turn.freed.push(token);
     }
 
     fn keep_the_bounds(&mut self, turn: &mut Turn) {

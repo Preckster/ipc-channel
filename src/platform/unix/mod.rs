@@ -539,6 +539,8 @@ pub struct OsIpcReceiverSet {
     most_at_first: usize,
     /// `MOST_READS_IN_A_PASS`, but for a test.
     most_reads: usize,
+    /// How many dropped messages have been written to standard error.
+    drops_written: u32,
 }
 
 impl Drop for OsIpcReceiverSet {
@@ -563,6 +565,7 @@ impl OsIpcReceiverSet {
             stall_limit: stall_limit(),
             most_at_first: partial::MOST_AT_FIRST,
             most_reads: MOST_READS_IN_A_PASS,
+            drops_written: 0,
         })
     }
 
