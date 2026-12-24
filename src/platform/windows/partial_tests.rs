@@ -679,6 +679,30 @@ fn a_group_is_held_to_its_bytes_while_its_messages_grow() {
     assert!(write(&other_rest, b"a"));
 }
 
+/// A message of which nothing has arrived counts to the bound of the set as any other.
+#[test]
+fn a_message_that_has_not_begun_to_arrive_counts_to_the_bound_of_the_set() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.stall_limit = None;
+    let mut kept = Vec::new();
+    let mut silent = |set: &mut OsIpcReceiverSet, group| {
+        let (sender, id) = member(set, group);
+        kept.push((begin(&sender, 6), sender));
+        (all_within(set, Duration::from_millis(10)), id)
+    };
+    let (got, first_id) = silent(&mut set, 0);
+    assert!(got.is_empty());
+    for message in 1..MOST_IN_A_SET as u64 {
+        let (got, _) = silent(&mut set, message / MOST_OF_A_GROUP as u64);
+        assert!(got.is_empty());
+    }
+    assert_eq!(set.kept.unfinished.len(), MOST_IN_A_SET);
+    // One more, of a group that holds nothing else: the oldest of a group of 8 goes.
+    let (got, _) = silent(&mut set, 100);
+    assert_eq!(got, [unreadable(first_id)]);
+    assert_eq!(set.kept.unfinished.len(), MOST_IN_A_SET);
+}
+
 #[test]
 fn the_end_of_a_sender_ends_its_unfinished_message() {
     let mut set = OsIpcReceiverSet::new().unwrap();
