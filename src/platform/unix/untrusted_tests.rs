@@ -550,7 +550,12 @@ fn a_receiver_read_by_itself_needs_memory_only_for_what_arrives() {
     // Much is stated and little sent.
     {
         let (rest_sender, rest_receiver) = channel().unwrap();
-        send_first(&sender, MAX_MESSAGE_LEN, b"first", &[rest_receiver.fd.get()]);
+        send_first(
+            &sender,
+            MAX_MESSAGE_LEN,
+            b"first",
+            &[rest_receiver.fd.get()],
+        );
         send_packet(&rest_sender, &[0; 1024], &[]);
     }
     // Much is sent in full. The sender has its data and its thread before the limit.

@@ -2305,8 +2305,7 @@ impl OsIpcSharedMemory {
         unsafe {
             // As long as stated and no longer: a section can be far larger than what its
             // sender says. A length of 0 would map all of it.
-            let address =
-                MapViewOfFile(handle.as_raw(), FILE_MAP_ALL_ACCESS, 0, 0, length.max(1));
+            let address = MapViewOfFile(handle.as_raw(), FILE_MAP_ALL_ACCESS, 0, 0, length.max(1));
             if address.Value.is_null() {
                 return Err(WinError::from_thread());
             }
