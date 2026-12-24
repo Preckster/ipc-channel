@@ -238,8 +238,8 @@ fn a_packet_for_a_receiver_that_has_no_read_in_flight_is_passed_over() {
             let (sender, receiver) = read_before_it_is_added();
             let mut set = OsIpcReceiverSet::new().unwrap();
             let id = set.add(receiver).unwrap();
-            assert_eq!(set.unread.len(), 1);
-            let key = set.unread[0].handle.as_raw().0 as usize;
+            assert!(set.readers[0].r#async.is_none());
+            let key = set.readers[0].handle.as_raw().0 as usize;
             let (second_sender, second) = channel().unwrap();
             let second = set.add(second).unwrap();
             post(&set, (key, ptr::null_mut()), STATUS_SUCCESS);
@@ -370,6 +370,62 @@ fn packets_without_a_pause_do_not_lengthen_the_wait() {
         drop(set);
         drop(others);
     });
+}
+
+/// One message in each of many channels: some wait when their receiver is added, some have been
+/// read before that, and the others come later. They are reported in the order in which they came.
+fn assert_reported_in_order(notification_modes: Option<u8>) {
+    for select in WAYS_TO_SELECT {
+        ends_in_time(move || {
+            let mut set = OsIpcReceiverSet::new().unwrap();
+            let mut senders = vec![];
+            let mut expected = vec![];
+            for n in 0..60u8 {
+                let (sender, receiver) = if n % 3 == 2 {
+                    read_before_it_is_added()
+                } else {
+                    channel().unwrap()
+                };
+                if let Some(modes) = notification_modes {
+                    let handle = receiver.reader.borrow().handle.as_raw();
+                    // The handle is with the read, if there is one.
+                    if handle != INVALID_HANDLE_VALUE {
+                        unsafe { SetFileCompletionNotificationModes(handle, modes) }.unwrap();
+                    }
+                }
+                let (id, data) = match n % 3 {
+                    0 => {
+                        sender.send(&[n], vec![], vec![]).unwrap();
+                        (set.add(receiver).unwrap(), vec![n])
+                    },
+                    1 => {
+                        let id = set.add(receiver).unwrap();
+                        sender.send(&[n], vec![], vec![]).unwrap();
+                        (id, vec![n])
+                    },
+                    _ => (set.add(receiver).unwrap(), b"early".to_vec()),
+                };
+                expected.push((id, Some(data)));
+                senders.push(sender);
+            }
+            let mut reported = vec![];
+            while reported.len() < expected.len() {
+                reported.extend(select(&mut set));
+            }
+            assert_eq!(reported, expected);
+            assert_reports_nothing(&mut set);
+        });
+    }
+}
+
+#[test]
+fn messages_of_different_channels_are_reported_in_the_order_in_which_they_came() {
+    assert_reported_in_order(None);
+}
+
+#[test]
+fn messages_of_different_channels_keep_their_order_without_a_packet_for_each() {
+    assert_reported_in_order(Some(NO_PACKET_ON_SUCCESS));
 }
 
 #[test]
