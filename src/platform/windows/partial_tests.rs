@@ -688,6 +688,7 @@ fn what_is_kept_for_a_message_grows_with_what_arrives() {
     // What a read in flight has in its buffer is not to be touched, so the growth is seen by
     // how much the set asks for: a buffer of the pipe for each.
     let held: usize = set
+        .kept
         .unfinished
         .iter()
         .map(|unfinished| unsafe { unfinished.pipe.r#async.as_ref().unwrap().alias().buf.capacity() })
