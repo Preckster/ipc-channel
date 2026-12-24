@@ -70,7 +70,10 @@ mod aliased_cell;
 
 pub mod broker;
 
+mod wait_packet;
+
 use self::aliased_cell::AliasedCell;
+use self::wait_packet::{SetPort, WaitPacket};
 
 mod large_send;
 
@@ -618,6 +621,13 @@ struct MessageReader {
     ///
     /// See `OsIpcReceiverSet::keep()`.
     own_packet: Option<usize>,
+
+    /// The port of the set that this reader is in.
+    set_port: Option<SetPort>,
+
+    /// The wait by which the set hears that the read in flight has ended.
+    /// Only held: dropping it ends the wait.
+    _wait: Option<WaitPacket>,
 }
 
 // We need to explicitly declare this, because of the raw pointer
@@ -647,6 +657,8 @@ impl MessageReader {
             r#async: None,
             entry_id: None,
             own_packet: None,
+            set_port: None,
+            _wait: None,
         }
     }
 
@@ -747,17 +759,24 @@ impl MessageReader {
             let mut overlapped: OVERLAPPED = mem::zeroed();
             // Create a manually reset event. The documentation for GetOverlappedResultEx
             // states you must do this in the remarks section.
-            overlapped.hEvent = read_event()?;
-            if self.entry_id.is_none() {
-                // Another process may have tied this end to a completion port of its own before
-                // it sent it here, and the tie holds for every handle of the end. With the low
-                // bit of the event's handle set, Windows queues nothing for this read to such a
-                // port, which would tell that process the address of the `OVERLAPPED`; the event
-                // is set as ever. A reader in a set is tied to the set's port, and needs the
-                // packet (topic `read-no-packet`).
-                overlapped.hEvent = HANDLE((overlapped.hEvent.0 as usize | 1) as *mut _);
-            }
+            let event = read_event()?;
+            // Another process may share this end, and the end may be on a completion port of
+            // that process. With the low bit of the event's handle set, Windows queues nothing
+            // for this read to the port of the end, which would tell that process the address
+            // of the `OVERLAPPED`; the event is set as ever (topic `read-no-packet`).
+            overlapped.hEvent = HANDLE((event.0 as usize | 1) as *mut _);
             let ov = NoDebug(Box::new(Overlapped::new(overlapped)));
+            // A set hears of the end of the read from the event. The wait begins before the
+            // read, so that the packets come in the order in which the reads end.
+            self._wait = match self.set_port {
+                Some(port) => Some(WaitPacket::new(
+                    port,
+                    event,
+                    self.handle.as_raw().0 as usize,
+                    &***ov,
+                )?),
+                None => None,
+            };
 
             // Temporarily extend the vector to span its entire capacity,
             // so we can safely sub-slice it for the actual read.
@@ -1108,6 +1127,7 @@ impl MessageReader {
         }
 
         self.entry_id = Some(entry_id);
+        self.set_port = Some(SetPort(iocp.as_raw()));
 
         if !self.read_buf.is_empty() {
             return Ok(());
@@ -1591,8 +1611,8 @@ pub struct OsIpcReceiverSet {
 
     /// The set of receivers, stored as MessageReaders.
     ///
-    /// Each has a read in flight, or a packet in the IOCP that the set has posted for it: see
-    /// `keep()`.
+    /// Each has a read in flight, with a wait that tells the IOCP of its end, or a packet in
+    /// the IOCP that the set has posted for it: see `keep()`.
     readers: Vec<MessageReader>,
 
     /// The number of the next packet that the set posts for a reader.
@@ -1713,17 +1733,15 @@ impl OsIpcReceiverSet {
 
     /// Put a reader into the set, or back into it, once its next read has begun.
     ///
-    /// No completion packet need come for a read that ended as soon as it began, and none comes
-    /// for bytes that were in the buffer when the receiver was added. So the set posts a packet
-    /// of its own for such a reader. The IOCP hands out its packets in the order in which they
-    /// came, so messages of different channels are reported in the order in which they came, and
-    /// a busy channel does not keep the others waiting. If Windows does send a packet for the
-    /// read, that one was there first; the set's own then names no reader any more and is passed
-    /// over (topic `packet-is-a-hint`).
+    /// The wait of a read queues its packet when the read ends, also when that is as soon as
+    /// it began. No packet comes for bytes that were in the buffer when the receiver was added,
+    /// so the set posts one of its own for such a reader. The IOCP hands out its packets in the
+    /// order in which they came, so messages of different channels are reported in the order in
+    /// which they came, and a busy channel does not keep the others waiting.
     ///
     /// With an error the reader stays with the caller, and no read of it is in flight.
     fn keep(&mut self, reader: &mut MessageReader) -> Result<(), WinIpcError> {
-        if reader.r#async.is_none() || reader.end_of_read().is_some() {
+        if reader.r#async.is_none() {
             let number = self.next_own_packet;
             self.next_own_packet = number.wrapping_add(1);
             let posted = unsafe {
@@ -1735,7 +1753,6 @@ impl OsIpcReceiverSet {
                 )
             };
             if let Err(err) = posted {
-                let _ = reader.conclude_ended_read();
                 return Err(err.into());
             }
             reader.own_packet = Some(number);
