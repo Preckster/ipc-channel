@@ -7,7 +7,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 //
-// Changed in the fork Preckster/ipc-channel: see PRECK.md, topic `broker-handles`.
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles` and `fair-turn`.
 
 use crate::platform::OsIpcSharedMemory;
 use crate::platform::{self, OsIpcChannel, OsIpcReceiverSet};
@@ -1205,4 +1205,54 @@ fn cross_process_two_step_transfer_spawn() {
 fn get_max_fragment_size() -> usize {
     // Some platforms have a very large max fragment size, so cap it to a reasonable value.
     OsIpcSender::get_max_fragment_size().min(65536)
+}
+
+/// 8 senders that never pause, and an honest one: each of its messages is taken within
+/// `LONGEST_WAIT` (topic `fair-turn`).
+#[cfg(all(
+    not(feature = "force-inprocess"),
+    any(target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn busy_senders_do_not_keep_an_honest_one_waiting() {
+    const LONGEST_WAIT: Duration = Duration::from_secs(2);
+    // The senders end by then, so that a set that never turns to the others fails the test.
+    const BUSY_FOR: Duration = Duration::from_secs(30);
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let started = Instant::now();
+    let busy: Vec<_> = (0..8)
+        .map(|_| {
+            let (sender, receiver) = platform::channel().unwrap();
+            set.add(receiver).unwrap();
+            thread::spawn(move || {
+                while started.elapsed() < BUSY_FOR && sender.send(b"x", vec![], vec![]).is_ok() {}
+            })
+        })
+        .collect();
+    let (honest, receiver) = platform::channel().unwrap();
+    let honest_id = set.add(receiver).unwrap();
+    thread::sleep(Duration::from_millis(200));
+
+    let mut longest = Duration::ZERO;
+    for round in 0..100 {
+        let sent = Instant::now();
+        honest.send(b"honest", vec![], vec![]).unwrap();
+        'wait: loop {
+            for result in set.select().unwrap() {
+                if result.unwrap().0 == honest_id {
+                    break 'wait;
+                }
+            }
+        }
+        longest = longest.max(sent.elapsed());
+        assert!(
+            longest < LONGEST_WAIT,
+            "message {round} waited {longest:?}"
+        );
+    }
+    println!("the longest wait of an honest message: {longest:?}");
+    drop(set);
+    for thread in busy {
+        thread.join().unwrap();
+    }
 }
