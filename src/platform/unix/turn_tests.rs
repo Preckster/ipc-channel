@@ -154,5 +154,8 @@ fn a_share_takes_a_full_socket_buffer() {
     let smallest = fill(1);
     assert!(smallest < MOST_MESSAGES_IN_A_SHARE, "{smallest} messages");
     let large = fill(32 << 10);
-    assert!(large * (32 << 10) < MOST_BYTES_IN_A_SHARE, "{large} messages");
+    assert!(
+        large * (32 << 10) < MOST_BYTES_IN_A_SHARE,
+        "{large} messages"
+    );
 }
