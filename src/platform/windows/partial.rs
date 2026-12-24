@@ -17,9 +17,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 
 use super::*;
-use crate::platform::unfinished::{
-    over_the_bounds, Stall, MOST_OF_A_GROUP, MOST_READS_IN_A_PASS,
-};
+use crate::platform::unfinished::{over_the_bounds, Stall, MOST_OF_A_GROUP, MOST_READS_IN_A_PASS};
 
 /// The most dropped messages of a set that are written to standard error: the lines must not
 /// fill a pipe by themselves.
@@ -126,10 +124,10 @@ pub(super) struct Kept {
 
 impl Kept {
     pub(super) fn is_empty(&self) -> bool {
-        self.unfinished.is_empty() &&
-            self.ready.is_empty() &&
-            self.freed.is_empty() &&
-            self.held.is_empty()
+        self.unfinished.is_empty()
+            && self.ready.is_empty()
+            && self.freed.is_empty()
+            && self.held.is_empty()
     }
 
     pub(super) fn set_group(&mut self, entry_id: u64, group: Group) {
@@ -163,8 +161,8 @@ fn is_full(unfinished: &[Unfinished], group: Group) -> bool {
     unfinished
         .iter()
         .filter(|message| message.stall.group == group)
-        .count() >=
-        MOST_OF_A_GROUP
+        .count()
+        >= MOST_OF_A_GROUP
 }
 
 /// Read what comes next of the `size` bytes of a message into the buffer of `pipe`.
@@ -241,8 +239,8 @@ impl OsIpcReceiverSet {
             loop {
                 // Not while the group has as many unfinished messages as it may: this one may
                 // be one more.
-                if Message::from_bytes(&reader.read_buf).is_some() &&
-                    is_full(&self.kept.unfinished, group)
+                if Message::from_bytes(&reader.read_buf).is_some()
+                    && is_full(&self.kept.unfinished, group)
                 {
                     self.kept.held.entry(group).or_default().push_back(reader);
                     return;

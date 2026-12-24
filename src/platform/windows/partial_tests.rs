@@ -664,10 +664,7 @@ fn a_pipe_that_the_set_cannot_read_ends_its_message_only() {
     for pipe in [tied, event] {
         announce(&a, 6, &[], pipe);
         a.send(b"next", vec![], vec![]).unwrap();
-        assert_eq!(
-            take(&mut set, 2),
-            [unreadable(a_id), whole(a_id, b"next")]
-        );
+        assert_eq!(take(&mut set, 2), [unreadable(a_id), whole(a_id, b"next")]);
     }
 }
 
@@ -691,7 +688,16 @@ fn what_is_kept_for_a_message_grows_with_what_arrives() {
         .kept
         .unfinished
         .iter()
-        .map(|unfinished| unsafe { unfinished.pipe.r#async.as_ref().unwrap().alias().buf.capacity() })
+        .map(|unfinished| unsafe {
+            unfinished
+                .pipe
+                .r#async
+                .as_ref()
+                .unwrap()
+                .alias()
+                .buf
+                .capacity()
+        })
         .sum();
     assert!(held <= MOST_IN_A_SET * 2 * PIPE_BUFFER_SIZE, "{held}");
 }

@@ -839,7 +839,10 @@ fn small_shares_and_full_groups_lose_nothing() {
             }
         }
         let start = Instant::now();
-        while sides.values().any(|side| side.got.len() < side.expected.len()) {
+        while sides
+            .values()
+            .any(|side| side.got.len() < side.expected.len())
+        {
             assert!(
                 start.elapsed() < PATIENCE,
                 "seed {seed}: something never came"

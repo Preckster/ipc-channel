@@ -82,9 +82,6 @@ use self::wait_packet::{SetPort, WaitPacket};
 
 mod large_send;
 
-mod partial;
-#[cfg(test)]
-mod partial_tests;
 #[cfg(test)]
 mod tests;
 
@@ -140,6 +137,11 @@ macro_rules! win32_trace {
         }
     }
 }
+
+// After `win32_trace!`, which it uses.
+mod partial;
+#[cfg(test)]
+mod partial_tests;
 
 /// When we create the pipe, how big of a write buffer do we specify?
 ///
@@ -1884,10 +1886,7 @@ impl OsIpcReceiverSet {
             if let Some(ended) = self.take_ended_reader(completion_key, ov_ptr) {
                 return Ok(Some(ended));
             }
-            if self
-                .kept
-                .is_read_of_a_pipe(completion_key, ov_ptr as usize)
-            {
+            if self.kept.is_read_of_a_pipe(completion_key, ov_ptr as usize) {
                 return Ok(None);
             }
             let longest = Duration::from_millis(wait.into()) + TIME_FOR_OTHER_PACKETS;
@@ -1900,11 +1899,7 @@ impl OsIpcReceiverSet {
     /// Take what can be had without waiting, and if that gives nothing wait once, for at most
     /// `wait` milliseconds or until an unfinished message is due. An error with `WAIT_TIMEOUT`
     /// says that `wait` has passed.
-    fn turn(
-        &mut self,
-        wait: u32,
-        results: &mut Vec<OsIpcSelectionResult>,
-    ) -> Result<(), WinError> {
+    fn turn(&mut self, wait: u32, results: &mut Vec<OsIpcSelectionResult>) -> Result<(), WinError> {
         self.kept.more = false;
         self.serve_ready(results);
         // Only now, after everything has been read, is a message known to stand still.
@@ -1920,8 +1915,7 @@ impl OsIpcReceiverSet {
             // A read of the pipe of an unfinished message has ended.
             Ok(None) => {},
             // The wait was cut short for an unfinished message.
-            Err(error)
-                if time < wait && error.code() == HRESULT::from_win32(WAIT_TIMEOUT.0) => {},
+            Err(error) if time < wait && error.code() == HRESULT::from_win32(WAIT_TIMEOUT.0) => {},
             Err(error) => return Err(error),
         }
         Ok(())
