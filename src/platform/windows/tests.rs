@@ -56,6 +56,9 @@ mod child_channel;
 #[path = "read_no_packet_tests.rs"]
 mod read_no_packet;
 
+#[path = "set_no_packet_tests.rs"]
+mod set_no_packet;
+
 /// An object to have a handle to. Any kind will do: the table does not look at it.
 fn new_event() -> WinHandle {
     WinHandle::new(unsafe { CreateEventA(None, false, false, None) }.expect("an event"))
