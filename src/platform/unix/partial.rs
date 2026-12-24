@@ -322,8 +322,6 @@ impl OsIpcReceiverSet {
             }
             return;
         }
-        // An event can bring a held channel here before `read_what_can_go_on` does.
-        self.held.retain(|&held| held != token);
         let result = match recv_first(fd, BlockingMode::Nonblocking) {
             Ok(First::Whole(message)) => OsIpcSelectionResult::DataReceived(id, message),
             Ok(First::Part(partial)) => {
