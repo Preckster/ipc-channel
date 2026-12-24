@@ -599,8 +599,24 @@ fn a_pass_that_stops_early_goes_on_without_an_event() {
     assert!(start.elapsed() < SOON);
 }
 
+/// Raise the number of descriptors this process may hold as far as it may.
+fn most_descriptors() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        limit.rlim_cur = limit.rlim_max;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+    }
+}
+
 #[test]
 fn the_descriptors_of_unfinished_messages_are_bounded() {
+    // This test and the ones beside it can need more than the usual limit leaves, and a cut
+    // at the limit makes a message unreadable for another reason.
+    most_descriptors();
     let mut set = OsIpcReceiverSet::new().unwrap();
     let mut kept = Vec::new();
     let mut ids = Vec::new();

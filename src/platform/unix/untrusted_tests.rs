@@ -438,29 +438,36 @@ fn a_cut_that_drops_the_kernels_own_message_is_the_senders() {
     }
 }
 
-/// A socket whose next read fails with `ENOBUFS`: a netlink socket that has been sent more
-/// than it holds. Any process can make one.
+/// A socket whose next read fails with `ENOBUFS`: a netlink socket that has been asked for
+/// more answers than it holds. Any process can make one.
 fn overrun_socket() -> OwnedFd {
-    let socket = || unsafe {
+    let socket = unsafe {
         let fd = libc::socket(
             libc::AF_NETLINK,
             libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            libc::NETLINK_USERSOCK,
+            libc::NETLINK_ROUTE,
         );
         assert!(fd >= 0, "{}", UnixError::last());
         OwnedFd::from_raw_fd(fd)
     };
-    let (receiver, flood) = (socket(), socket());
+    // Port 0 and no group: the kernel gives the socket a port, and as a destination it is
+    // the kernel.
     let mut address: libc::sockaddr_nl = unsafe { mem::zeroed() };
     address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-    address.nl_groups = 1;
     let address = &address as *const libc::sockaddr_nl as *const sockaddr;
     let length = mem::size_of::<libc::sockaddr_nl>() as socklen_t;
     let none: c_int = 0;
+    let request = libc::nlmsghdr {
+        nlmsg_len: mem::size_of::<libc::nlmsghdr>() as u32,
+        nlmsg_type: libc::NLMSG_NOOP as u16,
+        nlmsg_flags: (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16,
+        nlmsg_seq: 0,
+        nlmsg_pid: 0,
+    };
     unsafe {
         assert_eq!(
             libc::setsockopt(
-                receiver.as_raw_fd(),
+                socket.as_raw_fd(),
                 SOL_SOCKET,
                 libc::SO_RCVBUF,
                 &none as *const c_int as *const c_void,
@@ -468,21 +475,21 @@ fn overrun_socket() -> OwnedFd {
             ),
             0
         );
-        assert_eq!(libc::bind(receiver.as_raw_fd(), address, length), 0);
-        let data = [0u8; 1024];
+        assert_eq!(libc::bind(socket.as_raw_fd(), address, length), 0);
+        // Each is answered, and no answer is read.
         for _ in 0..64 {
-            // Says "connection refused" though the group gets it.
-            libc::sendto(
-                flood.as_raw_fd(),
-                data.as_ptr() as *const c_void,
-                data.len(),
+            let sent = libc::sendto(
+                socket.as_raw_fd(),
+                &request as *const libc::nlmsghdr as *const c_void,
+                mem::size_of::<libc::nlmsghdr>(),
                 0,
                 address,
                 length,
             );
+            assert_eq!(sent, mem::size_of::<libc::nlmsghdr>() as isize);
         }
     }
-    receiver
+    socket
 }
 
 #[test]
@@ -562,10 +569,14 @@ fn a_receiver_read_by_itself_needs_memory_only_for_what_arrives() {
     let data = vec![7u8; 200 << 20];
     let (go, gone) = std::sync::mpsc::channel();
     let to = sender.clone();
+    let (ready, running) = std::sync::mpsc::channel();
     let send = std::thread::spawn(move || {
+        ready.send(()).unwrap();
         gone.recv().unwrap();
         to.send(&data, vec![], vec![]).is_err()
     });
+    // A thread needs address space to start.
+    running.recv().unwrap();
 
     leave_address_space(64 << 20);
     let message = receiver.recv().unwrap();
