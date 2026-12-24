@@ -140,8 +140,9 @@ const PIPE_BUFFER_SIZE: usize = MAX_FRAGMENT_SIZE + 4 * 1024;
 /// to find one behind them that does (topic `packet-is-a-hint`).
 const TIME_FOR_OTHER_PACKETS: Duration = Duration::from_millis(10);
 
-/// How long a set that is dropped waits for its cancelled reads to end. They end at once; this
-/// is only so that nothing can make it wait for ever (topic `packet-is-a-hint`).
+/// How long a set that is dropped waits for its cancelled reads to end. `CancelIoEx` does not wait
+/// for that, and its documentation says that the `OVERLAPPED` must not be used again before. They
+/// end soon; this is only so that nothing can make it wait for ever (topic `packet-is-a-hint`).
 const TIME_TO_CANCEL: Duration = Duration::from_secs(2);
 
 /// How often, in milliseconds, a set that is dropped looks at its reads if no packet comes.
