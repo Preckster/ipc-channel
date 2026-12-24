@@ -7,8 +7,8 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 //
-// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`
-// and `receiver-refused`.
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`,
+// `receiver-refused` and `unfinished-message`.
 
 //! Routers allow converting IPC channels to crossbeam channels.
 //! The [RouterProxy] provides various methods to register
@@ -23,7 +23,9 @@ use std::thread::{self, JoinHandle};
 
 use crate::error::SerDeError;
 use crate::ipc::OpaqueIpcReceiver;
-use crate::ipc::{self, IpcMessage, IpcReceiver, IpcReceiverSet, IpcSelectionResult, IpcSender};
+use crate::ipc::{
+    self, Group, IpcMessage, IpcReceiver, IpcReceiverSet, IpcSelectionResult, IpcSender,
+};
 use crossbeam_channel::{self, Receiver, Sender};
 use serde_core::{Deserialize, Serialize};
 
@@ -90,7 +92,7 @@ impl RouterProxy {
     /// to the router.
     ///
     /// The `callback` is dropped when `receiver`'s channel disconnects.
-    fn add_route(&self, receiver: OpaqueIpcReceiver, callback: RouterHandler) {
+    fn add_route(&self, receiver: OpaqueIpcReceiver, group: Group, callback: RouterHandler) {
         let comm = self.comm.lock().unwrap();
 
         if comm.shutdown {
@@ -98,7 +100,7 @@ impl RouterProxy {
         }
 
         comm.msg_sender
-            .send(RouterMsg::AddRoute(receiver, callback))
+            .send(RouterMsg::AddRoute(receiver, group, callback))
             .unwrap();
         comm.wakeup_sender.send(()).unwrap();
     }
@@ -107,9 +109,19 @@ impl RouterProxy {
     /// to the router.
     ///
     /// The `callback` is dropped when `receiver`'s channel disconnects.
-    pub fn add_typed_route<T>(
+    pub fn add_typed_route<T>(&self, receiver: IpcReceiver<T>, callback: TypedRouterMultiHandler<T>)
+    where
+        T: Serialize + for<'de> Deserialize<'de> + 'static,
+    {
+        self.add_typed_route_in_group(receiver, Group::default(), callback);
+    }
+
+    /// Like [add_typed_route](RouterProxy::add_typed_route), with whom the receiver's
+    /// unfinished messages count against (topic `unfinished-message` in PRECK.md).
+    pub fn add_typed_route_in_group<T>(
         &self,
         receiver: IpcReceiver<T>,
+        group: Group,
         mut callback: TypedRouterMultiHandler<T>,
     ) where
         T: Serialize + for<'de> Deserialize<'de> + 'static,
@@ -122,6 +134,7 @@ impl RouterProxy {
 
         self.add_route(
             receiver.to_opaque(),
+            group,
             RouterHandler::Multi(Box::new(modified_callback)),
         );
     }
@@ -143,6 +156,7 @@ impl RouterProxy {
 
         self.add_route(
             receiver.to_opaque(),
+            Group::default(),
             RouterHandler::Once(Some(Box::new(modified_callback))),
         );
     }
@@ -269,9 +283,11 @@ impl Router {
                     // channel.
                     IpcSelectionResult::MessageReceived(id, _) if id == self.msg_wakeup_id => {
                         match self.msg_receiver.recv().unwrap() {
-                            RouterMsg::AddRoute(receiver, handler) => {
-                                let new_receiver_id =
-                                    self.ipc_receiver_set.add_opaque(receiver).unwrap();
+                            RouterMsg::AddRoute(receiver, group, handler) => {
+                                let new_receiver_id = self
+                                    .ipc_receiver_set
+                                    .add_opaque_in_group(receiver, group)
+                                    .unwrap();
                                 self.handlers.insert(new_receiver_id, handler);
                             },
                             RouterMsg::Shutdown(sender) => {
@@ -310,7 +326,7 @@ impl Router {
 enum RouterMsg {
     /// Register the receiver OpaqueIpcReceiver for listening for events on.
     /// When a message comes from this receiver, call RouterHandler.
-    AddRoute(OpaqueIpcReceiver, RouterHandler),
+    AddRoute(OpaqueIpcReceiver, Group, RouterHandler),
     /// Shutdown the router, providing a sender to send an acknowledgement.
     Shutdown(Sender<()>),
 }

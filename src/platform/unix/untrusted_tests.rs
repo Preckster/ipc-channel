@@ -9,13 +9,13 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 const HEADER: usize = 2 * mem::size_of::<usize>();
 
 /// One packet as it is, with `fds`.
-fn send_packet(sender: &OsIpcSender, bytes: &[u8], fds: &[c_int]) {
+pub(super) fn send_packet(sender: &OsIpcSender, bytes: &[u8], fds: &[c_int]) {
     let mut iovec = [iovec {
         iov_base: bytes.as_ptr() as *mut c_void,
         iov_len: bytes.len(),
     }];
-    // Room for 8 descriptors, aligned as a control header must be.
-    let mut control = [0u64; 8];
+    // Room for as many as a message may have, aligned as a control header must be.
+    let mut control = [0u64; 64];
     let cmsg_length = mem::size_of_val(fds) as c_uint;
     let buffer = control.as_mut_ptr() as *mut cmsghdr;
     let space = if fds.is_empty() {
@@ -41,7 +41,7 @@ fn send_packet(sender: &OsIpcSender, bytes: &[u8], fds: &[c_int]) {
 }
 
 /// A first fragment that states `total` bytes in the whole message and carries `data`.
-fn send_first(sender: &OsIpcSender, total: usize, data: &[u8], fds: &[c_int]) {
+pub(super) fn send_first(sender: &OsIpcSender, total: usize, data: &[u8], fds: &[c_int]) {
     let mut packet = (HEADER + data.len()).to_ne_bytes().to_vec();
     packet.extend_from_slice(&total.to_ne_bytes());
     packet.extend_from_slice(data);
@@ -86,7 +86,7 @@ fn assert_region_refused(fds: &[c_int], what: &str) {
 }
 
 /// A typed receiver, made as one that arrives in a message is, and the sending end of it.
-fn typed<T>() -> (OsIpcSender, T)
+pub(super) fn typed<T>() -> (OsIpcSender, T)
 where
     T: for<'de> serde_core::Deserialize<'de> + serde_core::Serialize,
 {
