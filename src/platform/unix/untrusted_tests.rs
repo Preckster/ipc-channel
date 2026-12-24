@@ -74,7 +74,10 @@ fn assert_refused(sender: &OsIpcSender, receiver: &OsIpcReceiver, what: &str) {
     let message = receiver.recv().expect(what);
     assert!(message.data.is_empty(), "{what}");
     assert!(message.os_ipc_shared_memory_regions.is_empty(), "{what}");
-    assert!(message.to::<()>().is_err(), "{what}");
+    assert!(
+        message.to::<()>().is_err_and(|e| !e.is_receivers_fault()),
+        "{what}"
+    );
     assert_eq!(receiver.recv().unwrap().data, b"next", "{what}");
 }
 
@@ -184,6 +187,17 @@ fn what_is_no_region_of_memory_is_refused() {
         );
         assert_region_refused(&[huge.as_raw_fd()], "huge pages");
     }
+}
+
+/// A sender that fills the room for control data has the kernel cut it, as a receiver at its
+/// limit on descriptors does. That is the sender's fault.
+#[test]
+fn more_descriptors_than_a_message_may_have_are_the_senders_fault() {
+    let (sender, receiver) = channel().unwrap();
+    let region = sealed(4096, GOOD);
+    let fds = vec![region.as_raw_fd(); MAX_FDS_IN_CMSG as usize + 8];
+    send_first(&sender, 0, b"", &fds);
+    assert_refused(&sender, &receiver, "too many descriptors");
 }
 
 #[test]

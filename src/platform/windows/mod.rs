@@ -9,7 +9,8 @@
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
 // `large-send`, `receiver-set-drop`, `read-event`, `receiver-refused`, `transit-bound`,
-// `packet-is-a-hint` and `read-no-packet`.
+// `packet-is-a-hint` and `read-no-packet`,
+// `unreadable-cause`.
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use postcard;
@@ -43,6 +44,8 @@ use windows::{
             DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS,
             ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
             ERROR_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+            ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_NO_SYSTEM_RESOURCES,
+            ERROR_OUTOFMEMORY, ERROR_TOO_MANY_OPEN_FILES,
             WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
@@ -1315,7 +1318,7 @@ impl OsIpcReceiver {
                 Ok(None) => {},
                 Err(WinIpcError::ChannelClosed) => return Err(WinIpcError::ChannelClosed),
                 // As in `select()`: an error for that message, not for the channel.
-                Err(_) => return Ok(IpcMessage::unreadable()),
+                Err(error) => return Ok(refused(&error)),
             }
 
             // Then, issue a read if we don't have one already in flight.
@@ -1953,7 +1956,7 @@ impl OsIpcReceiverSet {
                             closed = true;
                             break;
                         },
-                        Err(_) => IpcMessage::unreadable(),
+                        Err(error) => refused(&error),
                     };
                     win32_trace!(
                         "[# {:?}] receiver {:?} ({}) got a message",
@@ -2098,7 +2101,7 @@ impl OsIpcReceiverSet {
                             closed = true;
                             break;
                         },
-                        Err(_) => IpcMessage::unreadable(),
+                        Err(error) => refused(&error),
                     };
                     win32_trace!(
                         "[# {:?}] receiver {:?} ({}) got a message",
@@ -2384,6 +2387,29 @@ pub enum WinIpcError {
     ChannelClosed,
     #[error("No Data.")]
     NoData,
+}
+
+/// A message that could not be taken, with whose doing that is: this process's when it has no
+/// memory, handle or other resource left (to map a region or to read the data of a large
+/// message), else the sender's.
+fn refused(error: &WinIpcError) -> IpcMessage {
+    let out_of_room = [
+        ERROR_TOO_MANY_OPEN_FILES,
+        ERROR_NOT_ENOUGH_MEMORY,
+        ERROR_OUTOFMEMORY,
+        ERROR_NO_SYSTEM_RESOURCES,
+        ERROR_COMMITMENT_LIMIT,
+    ];
+    match error {
+        WinIpcError::WinError(error)
+            if out_of_room
+                .iter()
+                .any(|code| error.code() == code.to_hresult()) =>
+        {
+            IpcMessage::untaken()
+        },
+        _ => IpcMessage::unreadable(),
+    }
 }
 
 impl WinIpcError {
