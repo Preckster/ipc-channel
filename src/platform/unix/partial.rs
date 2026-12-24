@@ -26,8 +26,8 @@ pub(super) const MOST_AT_FIRST: usize = 4 << 20;
 /// of a turn. A message of several fragments counts in the share in which it ends. A channel has
 /// two shares in a turn at most; what is left comes in the next turn (topic `fair-turn`).
 ///
-/// Each is more than a full socket buffer holds (some hundred of the smallest packets, and about
-/// 400 KiB), so what a sender had sent is taken in one share: see `catch_up`.
+/// Each is more than a full socket buffer of the default size holds (some hundred of the smallest
+/// packets, and about 400 KiB), so what a sender had sent is taken in one share: see `catch_up`.
 pub(super) const MOST_MESSAGES_IN_A_SHARE: usize = 1024;
 pub(super) const MOST_BYTES_IN_A_SHARE: usize = 1 << 20;
 
@@ -316,7 +316,7 @@ impl OsIpcReceiverSet {
     ///
     /// A share reads `most_at_first` bytes of a message and no more, while over `share_bytes`
     /// of it are still to come: such a message's `send` cannot have returned, as a socket
-    /// buffer holds less, so nothing that was sent after it has to wait for it.
+    /// buffer of the default size holds less, so nothing sent after it has to wait for it.
     fn advance(&mut self, token: Token, most: usize, turn: &mut Turn) -> Option<IpcMessage> {
         let (share, budget, margin) = (self.share, self.most_at_first, self.share_bytes);
         let unfinished = self

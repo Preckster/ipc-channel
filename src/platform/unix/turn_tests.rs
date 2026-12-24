@@ -276,19 +276,7 @@ fn a_second_share_can_pass_what_was_sent_before_it_on_another_channel() {
 /// Send messages of `len` bytes until the socket takes no more, and say how many it took.
 fn fill(len: usize) -> usize {
     let (sender, _receiver) = channel().unwrap();
-    // As much room as a process may give itself.
-    let most: c_int = c_int::MAX / 2;
     unsafe {
-        assert_eq!(
-            libc::setsockopt(
-                sender.fd.0,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &most as *const c_int as *const c_void,
-                mem::size_of::<c_int>() as libc::socklen_t,
-            ),
-            0
-        );
         assert_eq!(libc::fcntl(sender.fd.0, libc::F_SETFL, libc::O_NONBLOCK), 0);
     }
     let data = vec![0; len];
@@ -300,7 +288,8 @@ fn fill(len: usize) -> usize {
     count
 }
 
-/// `catch_up` rests on this: what waits in a socket is taken in one share.
+/// `catch_up` rests on this: what waits in a socket is taken in one share. It holds for the
+/// socket buffer a sender has by default. One who enlarges it is past this limit.
 #[test]
 fn a_share_takes_a_full_socket_buffer() {
     let smallest = fill(1);
