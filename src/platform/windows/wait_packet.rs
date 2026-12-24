@@ -67,8 +67,7 @@ impl WaitPacket {
         overlapped: *const OVERLAPPED,
     ) -> Result<WaitPacket, WinError> {
         let mut handle = HANDLE::default();
-        unsafe { NtCreateWaitCompletionPacket(&mut handle, GENERIC_ALL, std::ptr::null()) }
-            .ok()?;
+        unsafe { NtCreateWaitCompletionPacket(&mut handle, GENERIC_ALL, std::ptr::null()) }.ok()?;
         let packet = WaitPacket(WinHandle::new(handle));
         unsafe {
             NtAssociateWaitCompletionPacket(
