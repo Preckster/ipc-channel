@@ -578,6 +578,9 @@ fn read_event() -> Result<HANDLE, WinError> {
     unsafe { CreateEventA(None, true, false, None) }
 }
 
+/// A reader taken out of its set, with what its read ended with.
+type EndedRead = (MessageReader, Result<(), WinIpcError>);
+
 /// Main object keeping track of a receive handle and its associated state.
 ///
 /// Implements blocking/nonblocking reads of messages from the handle.
@@ -1870,10 +1873,7 @@ impl OsIpcReceiverSet {
     /// the respective reader remains a member of the set,
     /// and the caller should add it back to the list of active readers
     /// after kicking off a new read operation on it.
-    fn fetch_iocp_result(
-        &mut self,
-        wait: u32,
-    ) -> Result<Option<(MessageReader, Result<(), WinIpcError>)>, WinError> {
+    fn fetch_iocp_result(&mut self, wait: u32) -> Result<Option<EndedRead>, WinError> {
         let started = Instant::now();
         loop {
             let left = if wait == INFINITE {
@@ -1932,7 +1932,7 @@ impl OsIpcReceiverSet {
         &mut self,
         completion_key: usize,
         ov_ptr: *mut OVERLAPPED,
-    ) -> Option<(MessageReader, Result<(), WinIpcError>)> {
+    ) -> Option<EndedRead> {
         // Find the matching receiver
         let reader_index = self.readers.iter().position(|reader| {
             if completion_key == OWN_PACKET {
