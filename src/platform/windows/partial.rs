@@ -174,7 +174,12 @@ fn read_on(pipe: &mut MessageReader, size: usize) -> Result<(), WinIpcError> {
         // Grows with what arrives, not with what the sender says is still to come.
         let more = cmp::min(size - len, cmp::max(len, PIPE_BUFFER_SIZE));
         if pipe.read_buf.try_reserve_exact(more).is_err() {
-            return Err(too_long("data").into());
+            // This process's own shortage, not the sender's: see `refused`.
+            return Err(WinError::new(
+                ERROR_NOT_ENOUGH_MEMORY.to_hresult(),
+                "no memory for the data of a message",
+            )
+            .into());
         }
     }
     pipe.start_read()
@@ -260,7 +265,7 @@ impl OsIpcReceiverSet {
                         closed = true;
                         break;
                     },
-                    Err(_) => IpcMessage::unreadable(),
+                    Err(error) => refused(&error),
                 };
                 win32_trace!(
                     "[# {:?}] receiver {:?} ({}) got a message",
@@ -326,29 +331,33 @@ impl OsIpcReceiverSet {
         // A handle that cannot be read, or that is tied to another completion port, is the
         // end of its message only. Joining the port also refuses one that was opened for
         // reads that block.
-        let begun = size.filter(|&size| {
+        let begun = size.ok_or_else(IpcMessage::unreadable).and_then(|size| {
             let key = pipe.handle.as_raw().0 as usize;
             // SAFETY: a call with a handle that this process holds, and the set's port.
             let joined = unsafe {
                 CreateIoCompletionPort(pipe.handle.as_raw(), Some(self.iocp.as_raw()), key, 0)
             };
-            joined.is_ok() && (size == 0 || read_on(&mut pipe, size).is_ok())
+            joined.map_err(|error| refused(&error.into()))?;
+            if size > 0 {
+                read_on(&mut pipe, size).map_err(|error| refused(&error))?;
+            }
+            Ok(size)
         });
         self.kept.serial += 1;
         let unfinished = Unfinished {
             serial: self.kept.serial,
             stall: Stall::new(group, 0, 0),
             pipe,
-            size: begun.unwrap_or(0),
+            size: begun.as_ref().copied().unwrap_or(0),
             tickets: large.tickets,
             channel,
             waited: false,
             reads: 0,
         };
         match begun {
-            None => self.end(unfinished, false, results),
-            Some(0) => self.end(unfinished, true, results),
-            Some(_) => {
+            Err(message) => self.end(unfinished, Some(message), results),
+            Ok(0) => self.end(unfinished, None, results),
+            Ok(_) => {
                 self.kept.unfinished.push(unfinished);
                 // What is in the pipe already is taken at once.
                 self.read_pipe(self.kept.serial, results);
@@ -357,12 +366,12 @@ impl OsIpcReceiverSet {
         }
     }
 
-    /// Take an ended message: give it, or a message that cannot be read, and free its channel.
+    /// Take an ended message: give it, or `failed` if it did not arrive, and free its channel.
     /// No read of its pipe is in flight.
     fn end(
         &mut self,
         unfinished: Unfinished,
-        complete: bool,
+        failed: Option<IpcMessage>,
         results: &mut Vec<OsIpcSelectionResult>,
     ) {
         let Unfinished {
@@ -373,14 +382,15 @@ impl OsIpcReceiverSet {
             waited,
             ..
         } = unfinished;
-        let message = complete
-            .then(|| {
-                let mut data = mem::take(&mut pipe.read_buf);
-                data.truncate(size);
-                assemble(tickets.redeem().ok()?, data).ok()
-            })
-            .flatten()
-            .unwrap_or_else(IpcMessage::unreadable);
+        let message = failed.unwrap_or_else(|| {
+            let mut data = mem::take(&mut pipe.read_buf);
+            data.truncate(size);
+            tickets
+                .redeem()
+                .map_err(WinIpcError::from)
+                .and_then(|handles| assemble(handles, data))
+                .unwrap_or_else(|error| refused(&error))
+        });
         // Closes the pipe, and so ends the `send` of a message that was not read to its end.
         drop(pipe);
         results.push(OsIpcSelectionResult::DataReceived(
@@ -447,9 +457,19 @@ impl OsIpcReceiverSet {
             let goes_on = result.is_ok() && len > unfinished.stall.bytes;
             unfinished.stall.has(len);
             let size = unfinished.size;
-            if !(goes_on && len < size && read_on(&mut unfinished.pipe, size).is_ok()) {
+            // What the message ends with here: nothing if all of it has arrived.
+            let ended = if !goes_on {
+                Some(Some(IpcMessage::unreadable()))
+            } else if len >= size {
+                Some(None)
+            } else {
+                read_on(&mut unfinished.pipe, size)
+                    .err()
+                    .map(|error| Some(refused(&error)))
+            };
+            if let Some(failed) = ended {
                 let unfinished = self.kept.unfinished.remove(index);
-                self.end(unfinished, goes_on && len >= size, results);
+                self.end(unfinished, failed, results);
                 return;
             }
             // The message has grown, and its group may now hold more than it may.
@@ -545,7 +565,7 @@ impl OsIpcReceiverSet {
             }
             thread::sleep(Duration::from_millis(1));
         }
-        self.end(unfinished, false, results);
+        self.end(unfinished, Some(IpcMessage::unreadable()), results);
     }
 
     /// How long a wait of at most `wait` milliseconds may last, so that the set looks at its

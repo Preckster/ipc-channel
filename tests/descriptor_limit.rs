@@ -175,7 +175,9 @@ fn refused_whole() {
             let before = descriptors();
             let received = with_room_for(room, || receiver.recv());
             assert!(
-                matches!(received, Err(IpcError::SerializationError(_))),
+                matches!(&received, Err(IpcError::SerializationError(error))
+                    if error.is_receivers_fault()
+                        && error.to_string() == ipc_channel::RECEIVERS_FAULT),
                 "room {room}, {bytes} bytes: {:?}",
                 received.map(|_| "a message")
             );
@@ -215,6 +217,6 @@ fn named_and_not_sent() {
     let receiver = receiver.to_opaque().to::<IpcSender<u32>>();
     assert!(matches!(
         receiver.recv(),
-        Err(IpcError::SerializationError(_))
+        Err(IpcError::SerializationError(error)) if !error.is_receivers_fault()
     ));
 }

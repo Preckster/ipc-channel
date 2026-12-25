@@ -8,7 +8,8 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
-// `receiver-refused` and `unfinished-message`.
+// `receiver-refused` and `unfinished-message`,
+// `unreadable-cause`.
 
 use crate::error::SerDeError;
 pub use crate::platform::Group;
@@ -327,7 +328,7 @@ where
         OS_IPC_CHANNELS_FOR_SERIALIZATION.with(|os_ipc_channels_for_serialization| {
             OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION.with(
                 |os_ipc_shared_memory_regions_for_serialization| {
-                    let bytes = postcard::to_stdvec(&data).map_err(SerDeError)?;
+                    let bytes = postcard::to_stdvec(&data).map_err(SerDeError::from)?;
                     let os_ipc_channels = os_ipc_channels_for_serialization.take();
                     let os_ipc_shared_memory_regions =
                         os_ipc_shared_memory_regions_for_serialization.take();
@@ -801,6 +802,8 @@ pub struct IpcMessage {
     pub(crate) os_ipc_shared_memory_regions: Vec<OsIpcSharedMemory>,
     /// The message arrived in a way that cannot be read, see [`IpcMessage::unreadable`].
     unreadable: bool,
+    /// Why it cannot be read is this process's own doing, see [`IpcMessage::untaken`].
+    receivers_fault: bool,
 }
 
 impl IpcMessage {
@@ -812,6 +815,7 @@ impl IpcMessage {
             os_ipc_channels: vec![],
             os_ipc_shared_memory_regions: vec![],
             unreadable: false,
+            receivers_fault: false,
         }
     }
 
@@ -835,10 +839,32 @@ impl IpcMessage {
         }
     }
 
+    /// A message that cannot be read because of this process, not of its sender: no
+    /// descriptor or memory was left for it, see [`SerDeError::is_receivers_fault`].
+    #[cfg(all(
+        not(feature = "force-inprocess"),
+        any(
+            target_os = "linux",
+            target_os = "openbsd",
+            target_os = "freebsd",
+            target_os = "illumos",
+            target_os = "windows",
+        )
+    ))]
+    pub(crate) fn untaken() -> Self {
+        Self {
+            receivers_fault: true,
+            ..Self::unreadable()
+        }
+    }
+
     /// The bytes of the message, for a channel that does not deserialize them.
     fn into_data(self) -> Result<Vec<u8>, SerDeError> {
         if self.unreadable {
-            return Err(SerDeError(postcard::Error::SerdeDeCustom));
+            return Err(SerDeError(
+                postcard::Error::SerdeDeCustom,
+                self.receivers_fault,
+            ));
         }
         Ok(self.data)
     }
@@ -864,6 +890,7 @@ impl IpcMessage {
             os_ipc_channels,
             os_ipc_shared_memory_regions,
             unreadable: false,
+            receivers_fault: false,
         }
     }
 
@@ -873,7 +900,10 @@ impl IpcMessage {
         T: for<'de> Deserialize<'de> + Serialize,
     {
         if self.unreadable {
-            return Err(SerDeError(postcard::Error::SerdeDeCustom));
+            return Err(SerDeError(
+                postcard::Error::SerdeDeCustom,
+                self.receivers_fault,
+            ));
         }
         OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
             OS_IPC_SHARED_MEMORY_REGIONS_FOR_DESERIALIZATION.with(
