@@ -59,7 +59,8 @@
 //!   in the process that had made the pipe.) A message that could not be sent is not one of
 //!   these: its sender takes its handles back, and so does the sender of a large message that
 //!   finds its receiver gone while it waits (see `large_send`).
-//! * The first process does not look at what kind of object a child deposits. It does count
+//! * The first process does not look at what kind of object a child deposits. So it closes each
+//!   on another thread, unless it knows that closing it cannot wait (see `close`). It does count
 //!   them: it holds at most [`MOST_IN_TRANSIT_FOR_A_CHILD`] at once that one child has deposited
 //!   and nobody has redeemed, and a deposit that would pass that is refused whole. How much
 //!   memory is behind them it does not know.
@@ -1032,6 +1033,8 @@ fn deposit_for_child(
             )
         }?;
         let mut copy = WinHandle::new(copy);
+        // Set at once: from here on a `?` drops it.
+        copy.from_a_child = true;
         copy.end = Some(given_by_the_child.clone());
         // Here, on the child's own thread and without the lock on the table.
         copy.overlapped = receiving && is_overlapped_pipe(&copy);

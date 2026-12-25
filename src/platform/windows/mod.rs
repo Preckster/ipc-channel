@@ -76,6 +76,8 @@ use windows::{
 
 mod aliased_cell;
 
+mod close;
+
 pub mod broker;
 
 mod wait_packet;
@@ -426,6 +428,7 @@ fn dup_handle(handle: &WinHandle) -> Result<WinHandle, WinError> {
     let mut copy = dup_handle_to_process(handle, &WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()))?;
     copy.end = handle.end.clone();
     copy.overlapped = handle.overlapped;
+    copy.from_a_child = handle.from_a_child;
     Ok(copy)
 }
 
@@ -442,6 +445,11 @@ fn move_handle_to_process(
     mut handle: WinHandle,
     other_process: &WinHandle,
 ) -> Result<WinHandle, WinError> {
+    // `DUPLICATE_CLOSE_SOURCE` closes on this thread, and also when nothing could be copied.
+    if handle.is_closed_elsewhere() {
+        // Dropping `handle` closes it.
+        return dup_handle_to_process(&handle, other_process);
+    }
     let result = dup_handle_to_process_with_flags(
         &handle,
         other_process,
@@ -462,21 +470,12 @@ struct WinHandle {
     /// Known to be a pipe opened for overlapped reads, on which `ReadFile` returns at once
     /// (topic `discard`). `false` also where that is not known.
     overlapped: bool,
+    /// Deposited by a child, or a copy of one that was (see `close`).
+    from_a_child: bool,
 }
 
 unsafe impl Send for WinHandle {}
 unsafe impl Sync for WinHandle {}
-
-impl Drop for WinHandle {
-    fn drop(&mut self) {
-        unsafe {
-            if self.is_valid() {
-                let result = CloseHandle(self.handle);
-                assert!(result.is_ok() || thread::panicking());
-            }
-        }
-    }
-}
 
 impl Default for WinHandle {
     fn default() -> WinHandle {
@@ -484,6 +483,7 @@ impl Default for WinHandle {
             handle: INVALID_HANDLE_VALUE,
             end: None,
             overlapped: false,
+            from_a_child: false,
         }
     }
 }
@@ -500,6 +500,7 @@ impl WinHandle {
             handle,
             end: None,
             overlapped: false,
+            from_a_child: false,
         }
     }
 
@@ -508,6 +509,7 @@ impl WinHandle {
             handle: INVALID_HANDLE_VALUE,
             end: None,
             overlapped: false,
+            from_a_child: false,
         }
     }
 

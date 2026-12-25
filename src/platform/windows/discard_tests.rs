@@ -10,7 +10,7 @@
 
 use std::os::windows::io::BorrowedHandle;
 use std::sync::mpsc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
@@ -24,6 +24,7 @@ use windows::core::PCSTR;
 
 use super::broker::testing::{AS_A_RECEIVING_END, Client, duplicate_child_end, is_in_table};
 use super::broker::{ChildLink, Ticket, Transfer};
+use super::partial::Tickets;
 use super::*;
 use crate::platform::OsIpcSharedMemory;
 use crate::test::{get_channel_name_arg, spawn_server};
@@ -301,4 +302,117 @@ fn cross_process_a_receiver_that_a_child_sends_is_known_to_be_overlapped() {
     assert!(child.wait().unwrap().success());
     let receiver = message.os_ipc_channels[0].to_receiver();
     assert!(receiver.reader.borrow().handle.overlapped);
+}
+
+/// The only handle of a synchronous pipe end with a read under way, as the first process has it
+/// after a child has deposited it. A write into the second handle ends the read.
+fn brought_with_a_read_under_way(client: &mut Client) -> (Vec<Ticket>, WinHandle, JoinHandle<()>) {
+    let (end, other) = synchronous_pipe();
+    let number = number_of(&end) as usize;
+    let read = thread::spawn(move || {
+        let mut byte = [0u8];
+        let mut read = 0;
+        let handle = HANDLE(number as _);
+        unsafe { ReadFile(handle, Some(&mut byte), Some(&mut read), None) }.unwrap();
+    });
+    // Until the read is under way.
+    thread::sleep(Duration::from_millis(500));
+    let tickets = client.deposit(&[number as u64]).unwrap();
+    // The copy in the table is the last one now.
+    drop(end);
+    (tickets, other, read)
+}
+
+/// Run `close` on a thread of its own, so that a close that waits fails the test.
+fn returns_soon(close: impl FnOnce() + Send + 'static) {
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        close();
+        done.send(())
+    });
+    finished
+        .recv_timeout(SOON)
+        .expect("closing waits for the read");
+}
+
+fn end_the_read(other: &WinHandle, read: JoinHandle<()>) {
+    assert!(!read.is_finished(), "nothing was read under way");
+    write_buf(other, b"x", AtomicMode::Atomic).unwrap();
+    read.join().unwrap();
+}
+
+fn taken_out(tickets: &[Ticket]) -> WinHandle {
+    broker::redeem(tickets).unwrap().pop().unwrap()
+}
+
+#[test]
+fn a_sender_that_a_child_deposited_is_not_waited_for() {
+    let mut client = child();
+    let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
+    let sender = OsIpcSender::from_handle(taken_out(&tickets));
+    let copy = sender.clone();
+    returns_soon(move || drop(sender));
+    returns_soon(move || drop(copy));
+    end_the_read(&other, read);
+}
+
+#[test]
+fn a_region_that_a_child_deposited_is_not_waited_for() {
+    let mut client = child();
+    let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
+    let handle = taken_out(&tickets);
+    returns_soon(move || assert!(OsIpcSharedMemory::from_received_handle(handle, 16).is_err()));
+    end_the_read(&other, read);
+}
+
+#[test]
+fn a_dropped_part_of_a_message_is_not_waited_for() {
+    let mut client = child();
+    let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
+    let message = Tickets::new(OutOfBandMessage {
+        channel_tickets: vec![tickets[0]],
+        shmem_tickets: vec![],
+        big_data_receiver_ticket: None,
+    });
+    returns_soon(move || drop(message));
+    assert_taken(&tickets);
+    end_the_read(&other, read);
+}
+
+/// Where nothing could be copied, a move closes the source all the same.
+#[test]
+fn a_move_to_another_process_does_not_wait_to_close_the_source() {
+    let mut client = child();
+    let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
+    let handle = taken_out(&tickets);
+    returns_soon(move || {
+        let no_process = WinHandle::new(unsafe { CreateEventA(None, false, false, None) }.unwrap());
+        assert!(move_handle_to_process(handle, &no_process).is_err());
+    });
+    end_the_read(&other, read);
+}
+
+/// A close that waits holds up no other.
+#[test]
+fn a_handle_is_closed_while_another_one_waits() {
+    let mut client = child();
+    let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
+    let waits = taken_out(&tickets);
+    returns_soon(move || drop(waits));
+    // Until its thread is in the close.
+    thread::sleep(Duration::from_millis(500));
+    for _ in 0..3 {
+        let (end, peer) = synchronous_pipe();
+        let brought = deposited(&mut client, number_of(&end));
+        drop(end);
+        drop(brought);
+        // The read ends with an error once the last handle of the other end is closed.
+        returns_soon(move || {
+            let mut byte = [0u8];
+            let mut read = 0;
+            let ended = unsafe { ReadFile(peer.as_raw(), Some(&mut byte), Some(&mut read), None) };
+            assert!(ended.is_err());
+        });
+    }
+    end_the_read(&other, read);
 }
