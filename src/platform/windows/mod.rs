@@ -146,6 +146,10 @@ mod partial;
 #[cfg(test)]
 mod partial_tests;
 
+mod discard;
+#[cfg(test)]
+mod discard_tests;
+
 /// When we create the pipe, how big of a write buffer do we specify?
 ///
 /// This is reserved in the nonpaged pool.  The fragment size is the
