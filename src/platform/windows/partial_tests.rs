@@ -18,11 +18,11 @@ use windows::Win32::Storage::FileSystem::WriteFile;
 use super::broker::testing::is_in_table;
 use super::broker::{Ticket, Transfer};
 use super::*;
-use windows::Win32::System::Pipes::{PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE};
 use crate::ipc::{self, IpcReceiver};
 use crate::platform::unfinished::{MOST_IN_A_SET, MOST_OF_A_GROUP};
 use crate::platform::OsIpcSharedMemory;
 use crate::router::RouterProxy;
+use windows::Win32::System::Pipes::{PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE};
 
 const SOON: Duration = Duration::from_secs(1);
 const PATIENCE: Duration = Duration::from_secs(60);

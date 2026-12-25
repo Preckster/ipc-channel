@@ -649,9 +649,6 @@ struct MessageReader {
     /// The port of the set that this reader is in.
     set_port: Option<SetPort>,
 
-    /// The set's own channel, which is never held for the unfinished messages of a group.
-    own_channel: bool,
-
     /// The wait by which the set hears that the read in flight has ended.
     /// Only held: dropping it ends the wait.
     _wait: Option<WaitPacket>,
@@ -692,7 +689,6 @@ impl MessageReader {
             entry_id: None,
             own_packet: None,
             set_port: None,
-            own_channel: false,
             _wait: None,
         }
     }
@@ -1700,6 +1696,10 @@ pub struct OsIpcReceiverSet {
     /// `MOST_READS_IN_A_PASS`, but for a test.
     most_reads: usize,
 
+    /// The channels added with `add_own`, which are never held for the unfinished messages of
+    /// a group.
+    own_channels: Vec<u64>,
+
     /// How many reads of unfinished messages the set has concluded.
     #[cfg(test)]
     pipe_reads: usize,
@@ -1760,6 +1760,7 @@ impl OsIpcReceiverSet {
                 stall_limit: stall_limit(),
                 most_bytes: MOST_BYTES_OF_A_GROUP,
                 most_reads: MOST_READS_IN_A_PASS,
+                own_channels: Vec::new(),
                 #[cfg(test)]
                 pipe_reads: 0,
             })
@@ -1797,8 +1798,8 @@ impl OsIpcReceiverSet {
     /// without which the set is of no use (topic `receiver-refused`).
     pub(crate) fn add_own(&mut self, receiver: OsIpcReceiver) -> Result<u64, WinIpcError> {
         let mut reader = receiver.reader.into_inner();
-        reader.own_channel = true;
         let entry_id = self.incrementor.next().unwrap();
+        self.own_channels.push(entry_id);
         self.add_reader(&mut reader, entry_id)?;
         Ok(entry_id)
     }

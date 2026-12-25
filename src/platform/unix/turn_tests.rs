@@ -8,8 +8,8 @@
 
 //! How much a set takes from one channel before it goes on to the next. Topic `fair-turn`.
 
-use super::partial::{MOST_BYTES_IN_A_SHARE, MOST_MESSAGES_IN_A_SHARE};
-use super::untrusted_tests::send_first;
+use super::partial::{MOST_BYTES_IN_A_SHARE, MOST_MESSAGES_IN_A_SHARE, SMALL_PIECE};
+use super::untrusted_tests::{send_first, send_packet};
 use super::*;
 
 const SOON: Duration = Duration::from_secs(1);
@@ -138,13 +138,13 @@ fn write_piece(rest: &OsIpcSender, piece: u8) {
 }
 
 /// A message of `b` ends while `a` has its second share: the set reads one of its pieces at a
-/// time. With `around`, `b` sends a message before it and one behind it. `d` sends one message
+/// time, as it does with pieces as small as these. With `around`, `b` sends a message before it
+/// and one behind it. `d` sends one message
 /// after `b` began.
 fn a_message_that_ends_in_a_second_share(around: bool) {
     let mut set = OsIpcReceiverSet::new().unwrap();
     set.share_messages = 2;
     set.most_at_first = 1;
-    set.most_reads = 1;
     let (a, a_id) = member(&mut set);
     let (b, b_id) = member(&mut set);
     let (d, d_id) = member(&mut set);
@@ -229,15 +229,17 @@ fn a_message_that_ends_later_counts_against_its_share() {
 
 #[test]
 fn an_unfinished_message_is_read_a_share_at_a_time() {
+    // Pieces of the smallest size after which the set reads on in the same call.
+    const PIECE: usize = SMALL_PIECE;
     let mut set = OsIpcReceiverSet::new().unwrap();
-    set.most_at_first = 2;
-    set.share_bytes = 4;
+    set.most_at_first = 2 * PIECE;
+    set.share_bytes = 4 * PIECE;
     let (a, a_id) = member(&mut set);
     let (rest, receiver) = channel().unwrap();
-    send_first(&a, 20, &[1], &[receiver.fd.get()]);
+    send_first(&a, 20 * PIECE, &[1; PIECE], &[receiver.fd.get()]);
     // All of it is there before the first turn.
     for _ in 0..19 {
-        write_piece(&rest, 0);
+        send_packet(&rest, &[0; PIECE], &[]);
     }
     let arrived = |set: &OsIpcReceiverSet| -> Vec<usize> {
         set.pollfds
@@ -247,7 +249,7 @@ fn an_unfinished_message_is_read_a_share_at_a_time() {
             .collect()
     };
     // A wait of no length is one turn.
-    for length in [3, 5, 7] {
+    for length in [3 * PIECE, 5 * PIECE, 7 * PIECE] {
         nothing_more(&mut set);
         assert_eq!(arrived(&set), [length]);
     }

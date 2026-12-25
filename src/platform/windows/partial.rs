@@ -242,7 +242,7 @@ impl OsIpcReceiverSet {
                 // Not while the group has as many unfinished messages as it may: this one may
                 // be one more.
                 // The process's own channel is not held: no other process writes into it.
-                if !reader.own_channel
+                if !self.own_channels.contains(&entry_id)
                     && Message::from_bytes(&reader.read_buf).is_some()
                     && is_full(&self.kept.unfinished, group)
                 {

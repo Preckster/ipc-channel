@@ -44,7 +44,7 @@ pub(super) struct Taken {
 /// A piece of a message that is smaller than this, and does not end it, is one that this library
 /// never sends (it halves a piece only while it has over 2,000 bytes). After one, the message is
 /// left until the next call, so that a sender of tiny pieces costs one read at a time.
-const SMALL_PIECE: usize = 512;
+pub(super) const SMALL_PIECE: usize = 512;
 
 /// The most dropped messages of a set that are written to standard error: the lines must not
 /// fill a pipe by themselves.
