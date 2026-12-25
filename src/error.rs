@@ -12,7 +12,7 @@ pub const RECEIVERS_FAULT: &str = "The receiving process could not take the mess
 #[derive(Debug, Error)]
 /// An error that occurs for serialization or deserialization
 pub struct SerDeError(
-    pub(crate) postcard::Error,
+    #[source] pub(crate) postcard::Error,
     /// Whether the receiving process is the cause, see [`SerDeError::is_receivers_fault`].
     pub(crate) bool,
 );

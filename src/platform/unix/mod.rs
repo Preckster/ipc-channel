@@ -168,8 +168,12 @@ struct PollEntry {
     pub fd: RawFd,
     /// Whom the channel's unfinished messages count against.
     group: Group,
+    /// The process's own channel, which is never held for its group.
+    own: bool,
     /// The message of this channel that has not all arrived yet.
     unfinished: Option<Box<Unfinished>>,
+    /// Whether the channel is in the set's list of held channels.
+    held: bool,
     /// What the channel has given in its latest share of a turn.
     taken: partial::Taken,
 }
@@ -572,6 +576,9 @@ pub struct OsIpcReceiverSet {
     most_reads: usize,
     /// How many dropped messages have been written to standard error.
     drops_written: u32,
+    /// How many reads of unfinished messages the set has made.
+    #[cfg(test)]
+    pipe_reads: usize,
 }
 
 impl Drop for OsIpcReceiverSet {
@@ -602,6 +609,8 @@ impl OsIpcReceiverSet {
             most_at_first: partial::MOST_AT_FIRST,
             most_reads: MOST_READS_IN_A_PASS,
             drops_written: 0,
+            #[cfg(test)]
+            pipe_reads: 0,
         })
     }
 
@@ -621,7 +630,9 @@ impl OsIpcReceiverSet {
             id: last_index,
             fd,
             group,
+            own: false,
             unfinished: None,
+            held: false,
             taken: partial::Taken::default(),
         };
         self.poll
@@ -629,6 +640,15 @@ impl OsIpcReceiverSet {
             .register(&mut SourceFd(&fd), fd_token, Interest::READABLE)?;
         self.pollfds.insert(fd_token, poll_entry);
         Ok(last_index)
+    }
+
+    /// Like `add`, for a receiver that this process made itself and that no other process
+    /// writes into. It is never held for the unfinished messages of a group.
+    pub(crate) fn add_own(&mut self, receiver: OsIpcReceiver) -> Result<u64, UnixError> {
+        let token = Token(receiver.fd.get() as usize);
+        let id = self.add(receiver)?;
+        self.pollfds.get_mut(&token).expect("just added").own = true;
+        Ok(id)
     }
 
     pub fn select(&mut self) -> Result<Vec<OsIpcSelectionResult>, UnixError> {

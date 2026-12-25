@@ -8,15 +8,12 @@
 
 //! The messages that a receiver set has begun to read and has not finished: whose they count as,
 //! how many there may be, and how long one may stand still. Topic `unfinished-message`.
-//!
-//! So far only the Unix set has such messages. On Windows a set still waits for the data of a
-//! large message, and a group changes nothing.
 
 /// Whom the unfinished messages of a receiver count against, for example one process that sends.
 ///
 /// The bounds hold for each group, so that one group cannot push out the messages of another.
 /// Receivers that are added without a group share [`Group::default`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Group {
     id: u64,
 }
@@ -40,6 +37,7 @@ impl Group {
         target_os = "openbsd",
         target_os = "freebsd",
         target_os = "illumos",
+        target_os = "windows",
     )
 ))]
 pub(crate) use self::bounds::*;
@@ -51,6 +49,7 @@ pub(crate) use self::bounds::*;
         target_os = "openbsd",
         target_os = "freebsd",
         target_os = "illumos",
+        target_os = "windows",
     )
 ))]
 mod bounds {
@@ -71,10 +70,10 @@ mod bounds {
     /// The most unfinished messages of one set.
     pub(crate) const MOST_IN_A_SET: usize = 64;
 
-    /// The most reads of unfinished messages in one pass before the set looks at anything else.
-    /// A sender whose `send` has returned has left no more than one buffer to read, which is far
-    /// less; a sender that writes tiny pieces without end does not keep the set.
-    pub(crate) const MOST_READS_IN_A_PASS: usize = 4096;
+    /// The most reads of one unfinished message between two waits of a set, however many
+    /// channels and messages the set takes meanwhile. A sender whose `send` has returned has
+    /// left no more than one buffer to read, which needs fewer.
+    pub(crate) const MOST_READS_IN_A_PASS: usize = 512;
 
     /// How long an unfinished message may stand still, unless `PRECK_IPC_STALL_SECS` says
     /// otherwise.
@@ -167,8 +166,12 @@ mod bounds {
     /// here: see [`MOST_OF_A_GROUP`].
     ///
     /// A group over its bounds loses its own message that has stood still the longest. A set
-    /// over its bound takes it from the group that holds the most.
-    pub(crate) fn over_the_bounds<K: Copy>(messages: &[(K, &Stall)]) -> Option<K> {
+    /// over its bound takes it from the group that holds the most. `most_bytes` is
+    /// [`MOST_BYTES_OF_A_GROUP`], or less in a test.
+    pub(crate) fn over_the_bounds<K: Copy>(
+        messages: &[(K, &Stall)],
+        most_bytes: usize,
+    ) -> Option<K> {
         let of = |group: Group| messages.iter().filter(move |(_, m)| m.group == group);
         let longest_still = |group: Group| {
             of(group)
@@ -178,7 +181,7 @@ mod bounds {
         for (_, message) in messages {
             let group = message.group;
             if of(group).map(|(_, m)| m.descriptors).sum::<usize>() > MOST_DESCRIPTORS_OF_A_GROUP
-                || of(group).map(|(_, m)| m.bytes).sum::<usize>() > MOST_BYTES_OF_A_GROUP
+                || of(group).map(|(_, m)| m.bytes).sum::<usize>() > most_bytes
             {
                 return longest_still(group);
             }
@@ -239,7 +242,10 @@ mod bounds {
         }
 
         fn victim(all: &[Stall]) -> Option<usize> {
-            over_the_bounds(&all.iter().enumerate().collect::<Vec<_>>())
+            over_the_bounds(
+                &all.iter().enumerate().collect::<Vec<_>>(),
+                MOST_BYTES_OF_A_GROUP,
+            )
         }
 
         #[test]
