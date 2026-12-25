@@ -118,3 +118,36 @@ fn a_read_that_panics_leaves_the_lists_empty() {
         0
     );
 }
+
+/// Sends when it is dropped, and says if that send panicked.
+struct SendsWhenDropped {
+    sender: IpcSender<()>,
+    panicked: std::sync::mpsc::Sender<bool>,
+}
+
+impl Drop for SendsWhenDropped {
+    fn drop(&mut self) {
+        let sent = catch_unwind(AssertUnwindSafe(|| self.sender.send(()).is_ok()));
+        self.panicked.send(sent.is_err()).unwrap();
+    }
+}
+
+thread_local! {
+    static SENDS_AT_END: RefCell<Option<SendsWhenDropped>> = const { RefCell::new(None) };
+}
+
+/// Without `try_with` in `EmptiedAtEnd` the process aborts here.
+#[test]
+fn a_send_after_the_lists_are_gone_panics_and_does_not_abort() {
+    let (sender, _receiver) = channel().unwrap();
+    let (panicked, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (first, _first_receiver) = channel().unwrap();
+        // Set before the lists are first used, so destroyed after them.
+        SENDS_AT_END.set(Some(SendsWhenDropped { sender, panicked }));
+        first.send(()).unwrap();
+    })
+    .join()
+    .unwrap();
+    assert_eq!(result.recv(), Ok(true));
+}
