@@ -146,6 +146,10 @@ mod partial;
 #[cfg(test)]
 mod partial_tests;
 
+mod discard;
+#[cfg(test)]
+mod discard_tests;
+
 /// When we create the pipe, how big of a write buffer do we specify?
 ///
 /// This is reserved in the nonpaged pool.  The fragment size is the
@@ -421,6 +425,7 @@ fn dup_handle_to_process_with_flags(
 fn dup_handle(handle: &WinHandle) -> Result<WinHandle, WinError> {
     let mut copy = dup_handle_to_process(handle, &WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()))?;
     copy.end = handle.end.clone();
+    copy.overlapped = handle.overlapped;
     Ok(copy)
 }
 
@@ -454,6 +459,9 @@ struct WinHandle {
     /// In a first process, for an end of a channel: which child reads what is sent through it
     /// (topic `transit-bound`).
     end: Option<broker::End>,
+    /// Known to be a pipe opened for overlapped reads, on which `ReadFile` returns at once
+    /// (topic `discard`). `false` also where that is not known.
+    overlapped: bool,
 }
 
 unsafe impl Send for WinHandle {}
@@ -475,6 +483,7 @@ impl Default for WinHandle {
         WinHandle {
             handle: INVALID_HANDLE_VALUE,
             end: None,
+            overlapped: false,
         }
     }
 }
@@ -487,13 +496,18 @@ impl PartialEq for WinHandle {
 
 impl WinHandle {
     fn new(handle: HANDLE) -> WinHandle {
-        WinHandle { handle, end: None }
+        WinHandle {
+            handle,
+            end: None,
+            overlapped: false,
+        }
     }
 
     fn invalid() -> WinHandle {
         WinHandle {
             handle: INVALID_HANDLE_VALUE,
             end: None,
+            overlapped: false,
         }
     }
 
@@ -1314,10 +1328,12 @@ impl OsIpcReceiver {
     fn new_named(pipe_name: &CString) -> Result<OsIpcReceiver, WinError> {
         unsafe {
             // create the pipe server
-            let handle = create_duplex(pipe_name)?;
+            // The name is new, so this is the server's end, which is opened for overlapped reads.
+            let mut handle = WinHandle::new(create_duplex(pipe_name)?);
+            handle.overlapped = true;
 
             Ok(OsIpcReceiver {
-                reader: RefCell::new(MessageReader::new(WinHandle::new(handle))),
+                reader: RefCell::new(MessageReader::new(handle)),
             })
         }
     }
@@ -1570,7 +1586,7 @@ impl OsIpcSender {
                     }
 
                     let handle = r.reader.into_inner().handle.take();
-                    transfers.push(broker::Transfer::Move(handle));
+                    transfers.push(broker::Transfer::Receiver(handle));
                 },
             }
         }
@@ -1583,7 +1599,7 @@ impl OsIpcSender {
 
                 // Put the receiver in the OOB data
                 let handle = receiver.reader.into_inner().handle.take();
-                transfers.push(broker::Transfer::Move(handle));
+                transfers.push(broker::Transfer::Receiver(handle));
                 oob.big_data_receiver_ticket = Some((broker::NO_TICKET, data.len() as u64));
 
                 Some(sender)
