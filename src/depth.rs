@@ -15,7 +15,7 @@ use serde_core::de::{
 };
 
 /// The most levels that a message may have. A message with more cannot be read.
-pub const MOST_NESTED_LEVELS: usize = 128;
+pub const MOST_NESTED_LEVELS: usize = 256;
 
 /// A deserializer, a visitor, a seed or an access, `depth` levels down in its message.
 pub(crate) struct Bounded<T> {
