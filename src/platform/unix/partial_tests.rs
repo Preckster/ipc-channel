@@ -709,7 +709,6 @@ fn the_end_of_a_channel_waits_for_what_is_left() {
 #[test]
 fn every_unfinished_message_is_read_before_a_freed_channel() {
     let mut set = OsIpcReceiverSet::new().unwrap();
-    set.most_reads = 1;
     let (x, x_id) = member(&mut set, 0);
     let (y, y_id) = member(&mut set, 0);
     let (z, z_id) = member(&mut set, 0);
@@ -914,4 +913,86 @@ fn the_line_about_a_drop_cannot_end_the_set() {
     unsafe { libc::close(ends[0]) };
     let mut set = OsIpcReceiverSet::new().unwrap();
     let _more = drop_messages(&mut set, 1);
+}
+
+/// The process's own channel is in no group that another can fill: routes are added, and the
+/// router ends, while the group without a number has all the unfinished messages that it may.
+#[test]
+fn a_router_own_channel_is_never_held() {
+    let router = RouterProxy::new();
+    let kept: Vec<_> = (0..MOST_OF_A_GROUP)
+        .map(|_| {
+            let (sender, receiver) = typed::<IpcReceiver<String>>();
+            router.add_typed_route(receiver, Box::new(|_| {}));
+            (begin(&sender, 1 << 20, b"a", &[]), sender)
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    let (sender, receiver) = ipc::channel::<String>().unwrap();
+    let (sent, got) = mpsc::channel();
+    router.add_typed_route_in_group(
+        receiver,
+        Group::new(7),
+        Box::new(move |message| drop(sent.send(message.ok()))),
+    );
+    sender.send("hello".to_string()).unwrap();
+    assert_eq!(got.recv_timeout(SOON).unwrap(), Some("hello".to_string()));
+
+    let (done, ended) = mpsc::channel();
+    thread::spawn(move || {
+        router.shutdown();
+        done.send(()).unwrap();
+    });
+    ended.recv_timeout(SOON).unwrap();
+    drop(kept);
+}
+
+/// A set with as many unfinished messages as a group may have, each with many tiny pieces
+/// waiting.
+fn tiny_pieces(set: &mut OsIpcReceiverSet) -> Vec<(OsIpcSender, OsIpcSender)> {
+    let kept: Vec<_> = (0..MOST_OF_A_GROUP)
+        .map(|_| {
+            let (sender, _) = member(set, 1);
+            (begin(&sender, 1 << 20, b"a", &[]), sender)
+        })
+        .collect();
+    assert!(all_within(set, Duration::from_millis(50)).is_empty());
+    for (rest, _) in &kept {
+        for _ in 0..100 {
+            assert!(write(rest, b"x"));
+        }
+    }
+    kept
+}
+
+/// Tiny pieces cost one read of each message for each message that is taken, not all of them.
+#[test]
+fn tiny_pieces_cost_one_read_at_a_time() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let (b, b_id) = member(&mut set, 2);
+    let _kept = tiny_pieces(&mut set);
+    b.send(b"B", vec![], vec![]).unwrap();
+    let before = set.pipe_reads;
+    assert_eq!(take(&mut set, 1), [whole(b_id, b"B")]);
+    // At most: at the start of a turn, before the message and after it; in two turns.
+    let reads = set.pipe_reads - before;
+    assert!(reads <= 8 * MOST_OF_A_GROUP, "{reads}");
+}
+
+/// The reads between two waits do not grow with the messages that are taken meanwhile.
+#[test]
+fn the_reads_of_a_pass_are_bounded() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    let (b, b_id) = member(&mut set, 2);
+    let _kept = tiny_pieces(&mut set);
+    set.most_reads = 3;
+    for _ in 0..50 {
+        b.send(b"B", vec![], vec![]).unwrap();
+    }
+    let before = set.pipe_reads;
+    // One turn takes them all.
+    let got = events(set.try_select().unwrap());
+    assert_eq!(got, vec![whole(b_id, b"B"); 50]);
+    let reads = set.pipe_reads - before;
+    assert!(reads <= 3 * MOST_OF_A_GROUP, "{reads}");
 }

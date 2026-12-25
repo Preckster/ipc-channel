@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 
 use super::*;
-use crate::platform::unfinished::{over_the_bounds, Stall, MOST_OF_A_GROUP, MOST_READS_IN_A_PASS};
+use crate::platform::unfinished::{over_the_bounds, Stall, MOST_OF_A_GROUP};
 
 /// The most dropped messages of a set that are written to standard error: the lines must not
 /// fill a pipe by themselves.
@@ -73,6 +73,8 @@ pub(super) struct Unfinished {
     stall: Stall,
     /// Whether the set has waited since the message was begun.
     waited: bool,
+    /// How often it has been read since the set last waited.
+    reads: usize,
 }
 
 /// A channel that the set can take something from without waiting.
@@ -239,7 +241,9 @@ impl OsIpcReceiverSet {
             loop {
                 // Not while the group has as many unfinished messages as it may: this one may
                 // be one more.
-                if Message::from_bytes(&reader.read_buf).is_some()
+                // The process's own channel is not held: no other process writes into it.
+                if !reader.own_channel
+                    && Message::from_bytes(&reader.read_buf).is_some()
                     && is_full(&self.kept.unfinished, group)
                 {
                     self.kept.held.entry(group).or_default().push_back(reader);
@@ -339,6 +343,7 @@ impl OsIpcReceiverSet {
             tickets: large.tickets,
             channel,
             waited: false,
+            reads: 0,
         };
         match begun {
             None => self.end(unfinished, false, results),
@@ -404,8 +409,14 @@ impl OsIpcReceiverSet {
     }
 
     /// Read the unfinished message with `serial` until nothing is there or it has ended.
+    ///
+    /// A read that this call began and that did not fill its room has taken all that was
+    /// there: the message is then left until the next call, so that a sender of tiny pieces
+    /// costs two reads at a time and no more.
     fn read_pipe(&mut self, serial: u64, results: &mut Vec<OsIpcSelectionResult>) {
-        for _ in 0..MOST_READS_IN_A_PASS {
+        // The read in flight at the start may have ended long ago, with little.
+        let mut begun_here = false;
+        loop {
             // Looked up each time: keeping the bounds may have dropped this one, or others.
             let Some(index) = self
                 .kept
@@ -416,10 +427,21 @@ impl OsIpcReceiverSet {
                 return;
             };
             let unfinished = &mut self.kept.unfinished[index];
+            if unfinished.reads >= self.most_reads {
+                // The read in flight may have ended already.
+                self.kept.more = true;
+                return;
+            }
             let Some(result) = unfinished.pipe.conclude_ended_read() else {
                 return;
             };
+            unfinished.reads += 1;
+            #[cfg(test)]
+            {
+                self.pipe_reads += 1;
+            }
             let len = unfinished.pipe.read_buf.len();
+            let short = len < unfinished.pipe.read_buf.capacity();
             // A read of nothing is what a sender of this library never writes, and one that
             // writes such pieces without end would keep the set busy.
             let goes_on = result.is_ok() && len > unfinished.stall.bytes;
@@ -432,9 +454,19 @@ impl OsIpcReceiverSet {
             }
             // The message has grown, and its group may now hold more than it may.
             self.keep_the_bounds(results);
+            if begun_here && short {
+                return;
+            }
+            begun_here = true;
         }
-        // The read in flight may have ended already.
-        self.kept.more = true;
+    }
+
+    /// Begin what lies between two waits: each unfinished message may be read anew.
+    pub(super) fn new_pass(&mut self) {
+        self.kept.more = false;
+        for unfinished in &mut self.kept.unfinished {
+            unfinished.reads = 0;
+        }
     }
 
     /// Note that the set waits now.

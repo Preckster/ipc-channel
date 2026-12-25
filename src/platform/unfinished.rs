@@ -70,10 +70,10 @@ mod bounds {
     /// The most unfinished messages of one set.
     pub(crate) const MOST_IN_A_SET: usize = 64;
 
-    /// The most reads of unfinished messages in one pass before the set looks at anything else.
-    /// A sender whose `send` has returned has left no more than one buffer to read, which is far
-    /// less; a sender that writes tiny pieces without end does not keep the set.
-    pub(crate) const MOST_READS_IN_A_PASS: usize = 4096;
+    /// The most reads of one unfinished message between two waits of a set, however many
+    /// channels and messages the set takes meanwhile. A sender whose `send` has returned has
+    /// left no more than one buffer to read, which needs fewer.
+    pub(crate) const MOST_READS_IN_A_PASS: usize = 512;
 
     /// How long an unfinished message may stand still, unless `PRECK_IPC_STALL_SECS` says
     /// otherwise.

@@ -12,7 +12,9 @@
 // `packet-is-a-hint`, `read-no-packet` and `unfinished-message`.
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
-use crate::platform::unfinished::{stall_limit, Group, MOST_BYTES_OF_A_GROUP};
+use crate::platform::unfinished::{
+    stall_limit, Group, MOST_BYTES_OF_A_GROUP, MOST_READS_IN_A_PASS,
+};
 use postcard;
 use serde_core;
 use thiserror::Error;
@@ -647,6 +649,9 @@ struct MessageReader {
     /// The port of the set that this reader is in.
     set_port: Option<SetPort>,
 
+    /// The set's own channel, which is never held for the unfinished messages of a group.
+    own_channel: bool,
+
     /// The wait by which the set hears that the read in flight has ended.
     /// Only held: dropping it ends the wait.
     _wait: Option<WaitPacket>,
@@ -687,6 +692,7 @@ impl MessageReader {
             entry_id: None,
             own_packet: None,
             set_port: None,
+            own_channel: false,
             _wait: None,
         }
     }
@@ -1690,6 +1696,13 @@ pub struct OsIpcReceiverSet {
 
     /// The most bytes that the unfinished messages of one group may have received.
     most_bytes: usize,
+
+    /// `MOST_READS_IN_A_PASS`, but for a test.
+    most_reads: usize,
+
+    /// How many reads of unfinished messages the set has concluded.
+    #[cfg(test)]
+    pipe_reads: usize,
 }
 
 impl Drop for OsIpcReceiverSet {
@@ -1746,6 +1759,9 @@ impl OsIpcReceiverSet {
                 kept: Kept::default(),
                 stall_limit: stall_limit(),
                 most_bytes: MOST_BYTES_OF_A_GROUP,
+                most_reads: MOST_READS_IN_A_PASS,
+                #[cfg(test)]
+                pipe_reads: 0,
             })
         }
     }
@@ -1781,6 +1797,7 @@ impl OsIpcReceiverSet {
     /// without which the set is of no use (topic `receiver-refused`).
     pub(crate) fn add_own(&mut self, receiver: OsIpcReceiver) -> Result<u64, WinIpcError> {
         let mut reader = receiver.reader.into_inner();
+        reader.own_channel = true;
         let entry_id = self.incrementor.next().unwrap();
         self.add_reader(&mut reader, entry_id)?;
         Ok(entry_id)
@@ -1899,7 +1916,7 @@ impl OsIpcReceiverSet {
     /// `wait` milliseconds or until an unfinished message is due. An error with `WAIT_TIMEOUT`
     /// says that `wait` has passed.
     fn turn(&mut self, wait: u32, results: &mut Vec<OsIpcSelectionResult>) -> Result<(), WinError> {
-        self.kept.more = false;
+        self.new_pass();
         self.serve_ready(results);
         // Only now, after everything has been read, is a message known to stand still.
         self.drop_what_stands_still(results);

@@ -41,6 +41,11 @@ pub(super) struct Taken {
     bytes: usize,
 }
 
+/// A piece of a message that is smaller than this, and does not end it, is one that this library
+/// never sends (it halves a piece only while it has over 2,000 bytes). After one, the message is
+/// left until the next call, so that a sender of tiny pieces costs one read at a time.
+const SMALL_PIECE: usize = 512;
+
 /// The most dropped messages of a set that are written to standard error: the lines must not
 /// fill a pipe by themselves.
 pub(super) const MOST_DROPS_WRITTEN: u32 = 10;
@@ -154,6 +159,8 @@ pub(super) struct Unfinished {
     watched: bool,
     /// The number of the latest share in which it was read, and the bytes read in that share.
     read: (u64, usize),
+    /// How often it has been read since the set last waited.
+    reads: usize,
 }
 
 /// What a set has still to do in its turn.
@@ -215,6 +222,15 @@ impl OsIpcReceiverSet {
     pub(super) fn turn(&mut self) -> Vec<OsIpcSelectionResult> {
         let mut turn = Turn::default();
         self.more = false;
+        for token in &self.waiting {
+            if let Some(unfinished) = self
+                .pollfds
+                .get_mut(token)
+                .and_then(|entry| entry.unfinished.as_mut())
+            {
+                unfinished.reads = 0;
+            }
+        }
         // The unfinished messages first: one whose `send` has returned is then complete before
         // anything is read that was sent after it.
         self.share += 1;
@@ -371,18 +387,21 @@ impl OsIpcReceiverSet {
         let before = unfinished.read.1;
         let total = unfinished.partial.total;
         let used_up = |len: usize| before + (len - start) >= budget && total - len > margin;
-        let mut reads = 0;
         let step = loop {
-            if used_up(unfinished.partial.buffer.len()) {
+            if unfinished.reads >= self.most_reads || used_up(unfinished.partial.buffer.len()) {
                 break Step::More;
             }
+            let had = unfinished.partial.buffer.len();
             let step = unfinished.partial.read(libc::MSG_DONTWAIT);
-            unfinished.stall.has(unfinished.partial.buffer.len());
-            reads += 1;
+            let has = unfinished.partial.buffer.len();
+            unfinished.stall.has(has);
+            unfinished.reads += 1;
+            #[cfg(test)]
+            {
+                self.pipe_reads += 1;
+            }
             match step {
-                Step::More
-                    if reads < self.most_reads
-                        && unfinished.partial.buffer.len() - start < most => {},
+                Step::More if has - had >= SMALL_PIECE && has - start < most => {},
                 _ => break step,
             }
         };
@@ -438,10 +457,11 @@ impl OsIpcReceiverSet {
             }
             return;
         }
-        let (fd, id, group) = (entry.fd, entry.id, entry.group);
+        let (fd, id, group, own) = (entry.fd, entry.id, entry.group, entry.own);
         // Nor while its group has as many unfinished messages as it may: what comes next may
         // be one more, and a first fragment cannot be put back. No event will tell again.
-        if self.group_is_full(group) {
+        // The process's own channel is not held: no other process writes into it.
+        if !own && self.group_is_full(group) {
             let entry = self.pollfds.get_mut(&token).expect("looked up above");
             if !entry.held {
                 entry.held = true;
@@ -520,6 +540,7 @@ impl OsIpcReceiverSet {
             stall,
             watched: false,
             read: (0, 0),
+            reads: 0,
         }));
         self.waiting.push(token);
     }

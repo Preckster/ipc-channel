@@ -18,6 +18,7 @@ use windows::Win32::Storage::FileSystem::WriteFile;
 use super::broker::testing::is_in_table;
 use super::broker::{Ticket, Transfer};
 use super::*;
+use windows::Win32::System::Pipes::{PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE};
 use crate::ipc::{self, IpcReceiver};
 use crate::platform::unfinished::{MOST_IN_A_SET, MOST_OF_A_GROUP};
 use crate::platform::OsIpcSharedMemory;
@@ -823,4 +824,106 @@ fn what_is_kept_for_a_message_grows_with_what_arrives() {
         })
         .sum();
     assert!(held <= MOST_IN_A_SET * 2 * PIPE_BUFFER_SIZE, "{held}");
+}
+
+/// The process's own channel is in no group that another can fill: routes are added, and the
+/// router ends, while the group without a number has all the unfinished messages that it may.
+#[test]
+fn a_router_own_channel_is_never_held() {
+    let router = RouterProxy::new();
+    let kept: Vec<_> = (0..MOST_OF_A_GROUP)
+        .map(|_| {
+            let (sender, receiver) = typed();
+            router.add_typed_route(receiver, Box::new(|_| {}));
+            (begin(&sender, 1 << 20), sender)
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    let (sender, receiver) = ipc::channel::<String>().unwrap();
+    let (sent, got) = mpsc::channel();
+    router.add_typed_route_in_group(
+        receiver,
+        Group::new(7),
+        Box::new(move |message| drop(sent.send(message.ok()))),
+    );
+    sender.send("hello".to_string()).unwrap();
+    assert_eq!(got.recv_timeout(SOON).unwrap(), Some("hello".to_string()));
+
+    let (done, ended) = mpsc::channel();
+    thread::spawn(move || {
+        router.shutdown();
+        done.send(()).unwrap();
+    });
+    ended.recv_timeout(SOON).unwrap();
+    drop(kept);
+}
+
+/// The writing and the reading end of a pipe in message mode, which this library never makes but
+/// another process can.
+fn message_pipe() -> (OsIpcSender, WinHandle) {
+    let name = make_pipe_name(&make_pipe_id());
+    let read = unsafe {
+        CreateNamedPipeA(
+            PCSTR::from_raw(name.as_ptr() as *const u8),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
+            1,
+            0,
+            PIPE_BUFFER_SIZE as u32,
+            0,
+            None,
+        )
+    }
+    .unwrap();
+    let read = WinHandle::new(read);
+    (OsIpcSender::connect_named(&name).unwrap(), read)
+}
+
+/// As many unfinished messages as a group may have, whose pipes give one read for each write.
+fn unfinished_in_messages(set: &mut OsIpcReceiverSet) -> Vec<(OsIpcSender, OsIpcSender)> {
+    let kept: Vec<_> = (0..MOST_OF_A_GROUP)
+        .map(|_| {
+            let (sender, _) = member(set, 1);
+            let (rest, read) = message_pipe();
+            announce(&sender, 1 << 20, &[], read);
+            (rest, sender)
+        })
+        .collect();
+    assert!(all_within(set, Duration::from_millis(50)).is_empty());
+    for (rest, _) in &kept {
+        for _ in 0..100 {
+            assert!(write(rest, b"x"));
+        }
+    }
+    kept
+}
+
+/// Tiny pieces cost two reads of each message for each message that is taken, not all of them.
+#[test]
+fn tiny_pieces_cost_two_reads_at_a_time() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.stall_limit = None;
+    let (b, b_id) = member(&mut set, 2);
+    let _kept = unfinished_in_messages(&mut set);
+    b.send(b"B", vec![], vec![]).unwrap();
+    let before = set.pipe_reads;
+    assert_eq!(take(&mut set, 1), [whole(b_id, b"B")]);
+    // Far less than the 800 pieces that wait.
+    let reads = set.pipe_reads - before;
+    assert!(reads <= 24 * MOST_OF_A_GROUP, "{reads}");
+}
+
+/// The reads between two waits are bounded, however often the set looks at its messages.
+#[test]
+fn the_reads_of_a_pass_are_bounded() {
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.stall_limit = None;
+    let _kept = unfinished_in_messages(&mut set);
+    set.most_reads = 1;
+    let before = set.pipe_reads;
+    // One turn, which looks at the messages twice.
+    let _ = set.turn(0, &mut Vec::new());
+    let reads = set.pipe_reads - before;
+    assert!(reads <= MOST_OF_A_GROUP, "{reads}");
+    assert!(reads > 0);
 }
