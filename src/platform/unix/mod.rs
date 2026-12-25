@@ -8,7 +8,7 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`,
-// `untrusted-message`, `read-signal` and `unfinished-message`,
+// `untrusted-message`, `read-signal`, `receiver-refused`, `unfinished-message` and
 // `unreadable-cause`.
 
 use crate::ipc::IpcMessage;
@@ -635,9 +635,16 @@ impl OsIpcReceiverSet {
             held: false,
             taken: partial::Taken::default(),
         };
-        self.poll
+        let registered = self
+            .poll
             .registry()
-            .register(&mut SourceFd(&fd), fd_token, Interest::READABLE)?;
+            .register(&mut SourceFd(&fd), fd_token, Interest::READABLE);
+        if let Err(error) = registered {
+            // The descriptor was taken from the receiver: nothing else would close it, and a
+            // sender would go on writing into a channel that nobody reads.
+            unsafe { libc::close(fd) };
+            return Err(error.into());
+        }
         self.pollfds.insert(fd_token, poll_entry);
         Ok(last_index)
     }

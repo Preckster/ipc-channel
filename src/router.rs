@@ -40,6 +40,8 @@ use serde_core::{Deserialize, Serialize};
 
 /// A router writes a line for so many panics of callbacks, and no more.
 const MOST_PANIC_LINES: usize = 10;
+/// A router writes a line for so many routes that could not be added, and no more.
+const MOST_REFUSED_LINES: usize = 10;
 /// How many characters of what a panic said the line holds.
 const MOST_PANIC_CHARS: usize = 256;
 
@@ -274,6 +276,8 @@ struct Router {
     abort_at_panic: bool,
     /// How many lines about panics have been written.
     panic_lines: usize,
+    /// How many lines about routes that could not be added have been written.
+    refused_lines: usize,
 }
 
 impl Router {
@@ -290,6 +294,7 @@ impl Router {
             handlers: HashMap::new(),
             abort_at_panic: false,
             panic_lines: 0,
+            refused_lines: 0,
         })
     }
 
@@ -317,11 +322,12 @@ impl Router {
                     IpcSelectionResult::MessageReceived(id, _) if id == self.msg_wakeup_id => {
                         match self.msg_receiver.recv().unwrap() {
                             RouterMsg::AddRoute(receiver, group, route) => {
-                                let new_receiver_id = self
-                                    .ipc_receiver_set
-                                    .add_opaque_in_group(receiver, group)
-                                    .unwrap();
-                                self.handlers.insert(new_receiver_id, route);
+                                match self.ipc_receiver_set.add_opaque_in_group(receiver, group) {
+                                    Ok(id) => {
+                                        self.handlers.insert(id, route);
+                                    },
+                                    Err(error) => self.refuse(route, error),
+                                }
                             },
                             RouterMsg::Shutdown(sender) => {
                                 sender
@@ -350,6 +356,23 @@ impl Router {
         for (_, route) in std::mem::take(&mut self.handlers) {
             self.catch(route.message_type, move || drop(route.handler));
         }
+    }
+
+    /// The set did not take the receiver of `route`, and has closed it (Unix: the process has
+    /// no watch left, for one). That is the end of this route alone: its callback is dropped,
+    /// which its owner sees as at the end of a channel, and a sender gets an error.
+    fn refuse(&mut self, route: Route, error: io::Error) {
+        if self.refused_lines < MOST_REFUSED_LINES {
+            self.refused_lines += 1;
+            // Not `eprintln!`, which panics if standard error cannot be written.
+            let _ = writeln!(
+                io::stderr(),
+                "ipc-channel router: a route for {} cannot be added: {error}. Its callback is \
+                 dropped and the other routes go on.",
+                route.message_type
+            );
+        }
+        self.catch(route.message_type, move || drop(route.handler));
     }
 
     /// Call the callback of route `id`. If it panics, it is dropped and never called again.
