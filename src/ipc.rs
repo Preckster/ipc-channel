@@ -897,7 +897,10 @@ impl IpcMessage {
                         .map(Some)
                         .collect();
 
-                    let result = postcard::from_bytes(&self.data).map_err(|e| e.into());
+                    // As `postcard::from_bytes`, with a limit for how deep the values are.
+                    let mut deserializer = postcard::Deserializer::from_bytes(&self.data);
+                    let result = T::deserialize(crate::depth::Bounded::new(&mut deserializer))
+                        .map_err(|e| e.into());
 
                     // Clear the shared memory
                     let _ = os_ipc_shared_memory_regions_for_deserialization.take();
