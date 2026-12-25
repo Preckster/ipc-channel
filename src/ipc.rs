@@ -355,6 +355,9 @@ where
     pub fn send(&self, data: T) -> Result<(), IpcError> {
         let _channels = EmptiedAtEnd(&OS_IPC_CHANNELS_FOR_SERIALIZATION);
         let _regions = EmptiedAtEnd(&OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION);
+        // What a serialization outside any `send` left in the lists is not this message's.
+        drop(OS_IPC_CHANNELS_FOR_SERIALIZATION.take());
+        drop(OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION.take());
         let bytes = postcard::to_stdvec(&data).map_err(SerDeError::from)?;
         Ok(self.os_sender.send(
             &bytes[..],
