@@ -173,6 +173,39 @@ fn a_panic_in_the_drop_of_what_a_panic_carries_does_not_end_the_router() {
     router.shutdown();
 }
 
+/// The drop of what a panic carries panics, and what that second panic carries would panic if
+/// it were dropped. The router never drops it.
+#[test]
+fn what_a_second_panic_carries_is_never_dropped() {
+    struct PanicsTwice(Sender<()>);
+    impl Drop for PanicsTwice {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+            panic::panic_any(PanicsAtDrop(self.0.clone()));
+        }
+    }
+
+    let router = RouterProxy::start(false).unwrap();
+    let other = echo(&router);
+    let (dropped, was_dropped) = crossbeam_channel::unbounded();
+    let mut carried = Some(PanicsTwice(dropped));
+    let (sender, receiver) = ipc::channel::<u32>().unwrap();
+    router.add_typed_route(
+        receiver,
+        Box::new(move |_| panic::panic_any(carried.take().unwrap())),
+    );
+
+    sender.send(1).unwrap();
+    assert_eq!(was_dropped.recv_timeout(LONG), Ok(()));
+    answers(&other, 2);
+    router.shutdown();
+    // `Disconnected` would say that the second payload was dropped.
+    assert_eq!(
+        was_dropped.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Empty)
+    );
+}
+
 /// The callbacks that are left when the router stops are dropped under the catch too.
 #[test]
 fn a_panic_in_the_drop_of_a_callback_at_shutdown_stays_in_the_router() {
