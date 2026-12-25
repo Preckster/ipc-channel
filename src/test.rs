@@ -8,7 +8,7 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`
-// and `receiver-refused`.
+// `receiver-refused` and `message-size`.
 
 use std::cell::RefCell;
 #[cfg(not(any(feature = "force-inprocess", target_os = "android", target_os = "ios")))]
@@ -724,6 +724,27 @@ fn router_big_data() {
     let received_people = callback_fired_receiver.recv().unwrap();
     assert_eq!(received_people, people);
     thread.join().unwrap();
+}
+
+#[test]
+fn recv_sized_counts_data_and_shared_memory() {
+    let (tx, rx) = ipc::channel().unwrap();
+    let data = vec![7u8; 100_000];
+    tx.send((data.clone(), Vec::<IpcSharedMemory>::new()))
+        .unwrap();
+    let ((received, _), size) = rx.recv_sized().unwrap();
+    assert_eq!(received, data);
+    // The data is written with its length, a few bytes more.
+    assert!((100_000..100_016).contains(&size), "{}", size);
+
+    let regions = vec![
+        IpcSharedMemory::from_byte(1, 1 << 20),
+        IpcSharedMemory::from_byte(2, 2 << 20),
+    ];
+    tx.send((Vec::<u8>::new(), regions)).unwrap();
+    let ((_, regions), size) = rx.recv_sized().unwrap();
+    assert_eq!(regions.len(), 2);
+    assert!((3 << 20..(3 << 20) + 16).contains(&size), "{}", size);
 }
 
 #[test]
