@@ -9,43 +9,42 @@ use serde::{Deserialize, Serialize};
 use crate::depth::MOST_NESTED_LEVELS;
 use crate::ipc::{self, IpcMessage};
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 enum Newtype {
     End,
     Next(Box<Newtype>),
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 enum Tuple {
     End,
     Next(u8, Box<Tuple>),
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 enum Fields {
     End,
     Next { next: Box<Fields> },
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct Optional(Option<Box<Optional>>);
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct List(Vec<List>);
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct Map(BTreeMap<u8, Map>);
 
 /// Sends `value` through a channel and reads it on a thread with the stack that Rust gives a
 /// new thread, which is what the reader of a channel usually has.
 fn arrives<T>(value: T) -> bool
 where
-    T: for<'de> Deserialize<'de> + Serialize + PartialEq + Debug + Send + 'static,
+    T: for<'de> Deserialize<'de> + Serialize + Clone + PartialEq + Debug + Send + 'static,
 {
-    let (sender, receiver) = ipc::channel().unwrap();
-    sender.send(&value).unwrap();
+    let (sender, receiver) = ipc::channel::<T>().unwrap();
+    sender.send(value.clone()).unwrap();
     let reader = thread::Builder::new().stack_size(2 * 1024 * 1024);
-    let receiver = receiver.to_opaque().to::<T>();
     reader
         .spawn(move || match receiver.recv() {
             Ok(read) => {
@@ -67,7 +66,7 @@ fn chain<T>(links: usize, end: T, next: impl Fn(T) -> T) -> T {
 /// `links` links are the most that arrive, and one more is refused.
 fn limit_is<T>(links: usize, end: fn() -> T, next: fn(T) -> T)
 where
-    T: for<'de> Deserialize<'de> + Serialize + PartialEq + Debug + Send + 'static,
+    T: for<'de> Deserialize<'de> + Serialize + Clone + PartialEq + Debug + Send + 'static,
 {
     assert!(arrives(chain(links, end(), next)), "at the limit");
     assert!(!arrives(chain(links + 1, end(), next)), "above the limit");
