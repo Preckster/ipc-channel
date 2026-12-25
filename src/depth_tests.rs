@@ -37,26 +37,27 @@ struct List(Vec<List>);
 struct Map(BTreeMap<u8, Map>);
 
 /// Sends `value` through a channel and reads it on a thread with the stack that Rust gives a
-/// new thread, which is what the reader of a channel usually has.
+/// new thread, which is what the reader of a channel usually has. The reader starts first: on
+/// Windows a large message is sent only as fast as it is read.
 fn arrives<T>(value: T) -> bool
 where
     T: for<'de> Deserialize<'de> + Serialize + Clone + PartialEq + Debug + Send + 'static,
 {
     let (sender, receiver) = ipc::channel::<T>().unwrap();
-    sender.send(value.clone()).unwrap();
-    let reader = thread::Builder::new().stack_size(2 * 1024 * 1024);
-    reader
+    let expected = value.clone();
+    let reader = thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
         .spawn(move || match receiver.recv() {
             Ok(read) => {
-                assert_eq!(read, value);
+                assert_eq!(read, expected);
                 true
             },
             Err(crate::IpcError::SerializationError(_)) => false,
             Err(error) => panic!("the channel failed: {error}"),
         })
-        .unwrap()
-        .join()
-        .unwrap()
+        .unwrap();
+    sender.send(value).unwrap();
+    reader.join().unwrap()
 }
 
 fn chain<T>(links: usize, end: T, next: impl Fn(T) -> T) -> T {
