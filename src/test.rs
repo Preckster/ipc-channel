@@ -730,9 +730,13 @@ fn router_big_data() {
 fn recv_sized_counts_data_and_shared_memory() {
     let (tx, rx) = ipc::channel().unwrap();
     let data = vec![7u8; 100_000];
-    tx.send((data.clone(), Vec::<IpcSharedMemory>::new()))
-        .unwrap();
+    // More than a Windows pipe holds: the send ends only while somebody reads.
+    let sender = {
+        let (tx, data) = (tx.clone(), data.clone());
+        thread::spawn(move || tx.send((data, Vec::<IpcSharedMemory>::new())).unwrap())
+    };
     let ((received, _), size) = rx.recv_sized().unwrap();
+    sender.join().unwrap();
     assert_eq!(received, data);
     // The data is written with its length, a few bytes more.
     assert!((100_000..100_016).contains(&size), "{}", size);
