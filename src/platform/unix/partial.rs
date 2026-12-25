@@ -14,7 +14,9 @@
 //! next. Topic `fair-turn`.
 
 use super::*;
-use crate::platform::unfinished::{over_the_bounds, Stall, MOST_IN_A_SET, MOST_OF_A_GROUP};
+use crate::platform::unfinished::{
+    over_the_bounds, Stall, MOST_BYTES_OF_A_GROUP, MOST_IN_A_SET, MOST_OF_A_GROUP,
+};
 use std::collections::VecDeque;
 use std::io::Write;
 
@@ -38,6 +40,11 @@ pub(super) struct Taken {
     messages: usize,
     bytes: usize,
 }
+
+/// A piece of a message that is smaller than this, and does not end it, is one that this library
+/// never sends (it halves a piece only while it has over 2,000 bytes). After one, the message is
+/// left until the next call, so that a sender of tiny pieces costs one read at a time.
+pub(super) const SMALL_PIECE: usize = 512;
 
 /// The most dropped messages of a set that are written to standard error: the lines must not
 /// fill a pipe by themselves.
@@ -152,6 +159,8 @@ pub(super) struct Unfinished {
     watched: bool,
     /// The number of the latest share in which it was read, and the bytes read in that share.
     read: (u64, usize),
+    /// How often it has been read since the set last waited.
+    reads: usize,
 }
 
 /// What a set has still to do in its turn.
@@ -213,6 +222,15 @@ impl OsIpcReceiverSet {
     pub(super) fn turn(&mut self) -> Vec<OsIpcSelectionResult> {
         let mut turn = Turn::default();
         self.more = false;
+        for token in &self.waiting {
+            if let Some(unfinished) = self
+                .pollfds
+                .get_mut(token)
+                .and_then(|entry| entry.unfinished.as_mut())
+            {
+                unfinished.reads = 0;
+            }
+        }
         // The unfinished messages first: one whose `send` has returned is then complete before
         // anything is read that was sent after it.
         self.share += 1;
@@ -249,14 +267,29 @@ impl OsIpcReceiverSet {
     /// and before it the channels that were held back for its group, which have waited longer.
     fn read_what_can_go_on(&mut self, turn: &mut Turn) {
         turn.read_freed_first();
-        for index in (0..self.held.len()).rev() {
-            let token = self.held[index];
-            if !self.group_is_full(self.pollfds[&token].group) {
-                // Should the first of them fill the group again, `read_next` holds the
-                // others again, in the same order.
-                turn.work.push_front(Work::Read(token));
-                self.held.remove(index);
+        if self.held.is_empty() {
+            return;
+        }
+        // Once for all of them: many channels can be held.
+        let full: Vec<Group> = self
+            .waiting
+            .iter()
+            .map(|token| self.pollfds[token].group)
+            .filter(|&group| self.group_is_full(group))
+            .collect();
+        let mut released = Vec::new();
+        self.held.retain(|token| {
+            let entry = self.pollfds.get_mut(token).expect("a held channel");
+            entry.held = full.contains(&entry.group);
+            if !entry.held {
+                released.push(*token);
             }
+            entry.held
+        });
+        // Should the first of them fill the group again, `read_next` holds the others
+        // again, in the same order.
+        for token in released.into_iter().rev() {
+            turn.work.push_front(Work::Read(token));
         }
     }
 
@@ -354,18 +387,21 @@ impl OsIpcReceiverSet {
         let before = unfinished.read.1;
         let total = unfinished.partial.total;
         let used_up = |len: usize| before + (len - start) >= budget && total - len > margin;
-        let mut reads = 0;
         let step = loop {
-            if used_up(unfinished.partial.buffer.len()) {
+            if unfinished.reads >= self.most_reads || used_up(unfinished.partial.buffer.len()) {
                 break Step::More;
             }
+            let had = unfinished.partial.buffer.len();
             let step = unfinished.partial.read(libc::MSG_DONTWAIT);
-            unfinished.stall.has(unfinished.partial.buffer.len());
-            reads += 1;
+            let has = unfinished.partial.buffer.len();
+            unfinished.stall.has(has);
+            unfinished.reads += 1;
+            #[cfg(test)]
+            {
+                self.pipe_reads += 1;
+            }
             match step {
-                Step::More
-                    if reads < self.most_reads
-                        && unfinished.partial.buffer.len() - start < most => {},
+                Step::More if has - had >= SMALL_PIECE && has - start < most => {},
                 _ => break step,
             }
         };
@@ -427,11 +463,14 @@ impl OsIpcReceiverSet {
             }
             return;
         }
-        let (fd, id, group) = (entry.fd, entry.id, entry.group);
+        let (fd, id, group, own) = (entry.fd, entry.id, entry.group, entry.own);
         // Nor while its group has as many unfinished messages as it may: what comes next may
         // be one more, and a first fragment cannot be put back. No event will tell again.
-        if self.group_is_full(group) {
-            if !self.held.contains(&token) {
+        // The process's own channel is not held: no other process writes into it.
+        if !own && self.group_is_full(group) {
+            let entry = self.pollfds.get_mut(&token).expect("looked up above");
+            if !entry.held {
+                entry.held = true;
                 self.held.push(token);
             }
             return;
@@ -507,6 +546,7 @@ impl OsIpcReceiverSet {
             stall,
             watched: false,
             read: (0, 0),
+            reads: 0,
         }));
         self.waiting.push(token);
     }
@@ -562,7 +602,7 @@ impl OsIpcReceiverSet {
                 })
                 .collect();
             debug_assert!(messages.len() <= MOST_IN_A_SET + 1);
-            let Some(victim) = over_the_bounds(&messages) else {
+            let Some(victim) = over_the_bounds(&messages, MOST_BYTES_OF_A_GROUP) else {
                 return;
             };
             self.give_up(victim, "there are too many unfinished messages", turn);
