@@ -62,6 +62,11 @@ impl<T> IpcReceiver<T> {
     /// callback among them. A receiver that is only dropped leaves those handles in the first
     /// process until the sending child ends.
     ///
+    /// Only a receiving end known to be an overlapped pipe is read: one that this process made or
+    /// asked the first process for, or one that a message brought to the first process. Any other
+    /// (a synchronous handle that a child named, or one that came as an `OwnedHandle`) is closed
+    /// unread, and what its messages hold stays until the sending child ends.
+    ///
     /// The data of a large message is not read, and its `send` fails. What has arrived only in
     /// part, what is sent while this runs, and what is behind the first message are not reached.
     pub fn discard(self) {

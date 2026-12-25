@@ -13,12 +13,23 @@
 //! (see `broker`), so a receiver that is dropped unread leaves it there. `try_recv` takes it out,
 //! but only until the first byte of a message has arrived: from there on it waits for the rest,
 //! for as long as the sender likes.
+//!
+//! On a synchronous handle `ReadFile` waits also with an `OVERLAPPED`, and a child can name one
+//! as a receiving end. So only a handle known to be an overlapped pipe is read.
 
-use super::{MessageReader, OsIpcReceiver};
+use std::mem::ManuallyDrop;
+use std::thread;
+
+use super::{MessageReader, OsIpcReceiver, WinHandle};
 
 impl OsIpcReceiver {
     /// Close the receiver, and with it the handles of the next message if the message is here.
     /// This never waits for the sender.
+    ///
+    /// A receiving end is read only if it is known to be an overlapped pipe: one that this
+    /// process made or asked the first process for, or one that a message brought to the first
+    /// process. Any other is closed unread, on a thread of its own, and the handles of its
+    /// messages stay until the sending child ends.
     ///
     /// Of a large message the data is not read: its pipe is closed, so that its `send` fails.
     /// Of a message that has arrived only in part, and of one that is sent while this runs,
@@ -33,6 +44,10 @@ impl MessageReader {
     fn discard_message(&mut self) {
         // A `try_recv` that found nothing left a read in flight.
         self.cancel_io();
+        if !self.handle.overlapped {
+            close_elsewhere(self.handle.take());
+            return;
+        }
         loop {
             // Dropping what is taken closes it. `true`: the data of a large message stays in
             // its pipe, which is closed unread.
@@ -54,4 +69,15 @@ impl MessageReader {
         self.cancel_io();
         drop(self.take_message(true));
     }
+}
+
+/// Closing the last handle of a synchronous pipe waits for the read or write that is under way
+/// on it, so that is left to a thread that nothing waits for. It lasts until the child that has
+/// the read under way ends, at the latest.
+fn close_elsewhere(handle: WinHandle) {
+    let handle = ManuallyDrop::new(handle);
+    // Without a thread the handle stays open, which is better than waiting.
+    let _ = thread::Builder::new()
+        .name("ipc-discard".into())
+        .spawn(move || drop(ManuallyDrop::into_inner(handle)));
 }
