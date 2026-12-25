@@ -937,7 +937,9 @@ impl IpcMessage {
                 .map(Some)
                 .collect(),
         );
-        postcard::from_bytes(&self.data).map_err(|e| e.into())
+        // As `postcard::from_bytes`, with a limit for how deep the values are.
+        let mut deserializer = postcard::Deserializer::from_bytes(&self.data);
+        T::deserialize(crate::depth::Bounded::new(&mut deserializer)).map_err(|e| e.into())
     }
 }
 

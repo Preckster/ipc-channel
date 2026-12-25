@@ -34,14 +34,18 @@ pub mod asynch;
 #[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
 extern crate windows;
 
+mod depth;
 mod error;
 pub mod ipc;
 pub mod platform;
 pub mod router;
 
 #[cfg(test)]
+mod depth_tests;
+#[cfg(test)]
 mod test;
 
+pub use depth::MOST_NESTED_LEVELS;
 pub use error::{IpcError, SerDeError, TryRecvError, TrySelectError, RECEIVERS_FAULT};
 #[cfg(all(not(feature = "force-inprocess"), target_os = "macos"))]
 pub use platform::set_bootstrap_prefix;
