@@ -74,7 +74,10 @@ fn assert_refused(sender: &OsIpcSender, receiver: &OsIpcReceiver, what: &str) {
     let message = receiver.recv().expect(what);
     assert!(message.data.is_empty(), "{what}");
     assert!(message.os_ipc_shared_memory_regions.is_empty(), "{what}");
-    assert!(message.to::<()>().is_err(), "{what}");
+    assert!(
+        message.to::<()>().is_err_and(|e| !e.is_receivers_fault()),
+        "{what}"
+    );
     assert_eq!(receiver.recv().unwrap().data, b"next", "{what}");
 }
 
@@ -184,6 +187,17 @@ fn what_is_no_region_of_memory_is_refused() {
         );
         assert_region_refused(&[huge.as_raw_fd()], "huge pages");
     }
+}
+
+/// A sender that fills the room for control data has the kernel cut it, as a receiver at its
+/// limit on descriptors does. That is the sender's fault.
+#[test]
+fn more_descriptors_than_a_message_may_have_are_the_senders_fault() {
+    let (sender, receiver) = channel().unwrap();
+    let region = sealed(4096, GOOD);
+    let fds = vec![region.as_raw_fd(); MAX_FDS_IN_CMSG as usize + 8];
+    send_first(&sender, 0, b"", &fds);
+    assert_refused(&sender, &receiver, "too many descriptors");
 }
 
 #[test]
@@ -398,6 +412,181 @@ fn a_long_message_that_nobody_takes_fails_its_send() {
     assert_eq!(sent.recv_timeout(Duration::from_secs(30)), Ok(true));
 }
 
+const SO_PASSPIDFD: c_int = 76;
+
+#[test]
+fn a_cut_that_drops_the_kernels_own_message_is_the_senders() {
+    for count in [59, 60] {
+        let (sender, receiver) = channel().unwrap();
+        let on: c_int = 1;
+        let set = unsafe {
+            libc::setsockopt(
+                receiver.fd.get(),
+                SOL_SOCKET,
+                SO_PASSPIDFD,
+                &on as *const c_int as *const c_void,
+                mem::size_of::<c_int>() as socklen_t,
+            )
+        };
+        if set != 0 {
+            // Linux before 6.5.
+            return;
+        }
+        let region = sealed(4096, GOOD);
+        send_first(&sender, 0, b"", &vec![region.as_raw_fd(); count]);
+        assert_refused(&sender, &receiver, "a cut after many descriptors");
+    }
+}
+
+/// A socket whose next read fails with `ENOBUFS`: a netlink socket that has been asked for
+/// more answers than it holds. Any process can make one.
+fn overrun_socket() -> OwnedFd {
+    let socket = unsafe {
+        let fd = libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        );
+        assert!(fd >= 0, "{}", UnixError::last());
+        OwnedFd::from_raw_fd(fd)
+    };
+    // Port 0 and no group: the kernel gives the socket a port, and as a destination it is
+    // the kernel.
+    let mut address: libc::sockaddr_nl = unsafe { mem::zeroed() };
+    address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    let address = &address as *const libc::sockaddr_nl as *const sockaddr;
+    let length = mem::size_of::<libc::sockaddr_nl>() as socklen_t;
+    let none: c_int = 0;
+    let request = libc::nlmsghdr {
+        nlmsg_len: mem::size_of::<libc::nlmsghdr>() as u32,
+        nlmsg_type: libc::NLMSG_NOOP as u16,
+        nlmsg_flags: (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16,
+        nlmsg_seq: 0,
+        nlmsg_pid: 0,
+    };
+    unsafe {
+        assert_eq!(
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &none as *const c_int as *const c_void,
+                mem::size_of::<c_int>() as socklen_t,
+            ),
+            0
+        );
+        assert_eq!(libc::bind(socket.as_raw_fd(), address, length), 0);
+        // Each is answered, and no answer is read.
+        for _ in 0..64 {
+            let sent = libc::sendto(
+                socket.as_raw_fd(),
+                &request as *const libc::nlmsghdr as *const c_void,
+                mem::size_of::<libc::nlmsghdr>(),
+                0,
+                address,
+                length,
+            );
+            assert_eq!(sent, mem::size_of::<libc::nlmsghdr>() as isize);
+        }
+    }
+    socket
+}
+
+#[test]
+fn a_rest_channel_whose_read_fails_for_no_room_is_the_senders() {
+    let (sender, receiver) = channel().unwrap();
+    send_first(&sender, 100, b"", &[overrun_socket().as_raw_fd()]);
+    assert_refused(&sender, &receiver, "a channel that says it has no room");
+
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.add(receiver).unwrap();
+    send_first(&sender, 100, b"", &[overrun_socket().as_raw_fd()]);
+    let message = loop {
+        if let Some(result) = set.select().unwrap().pop() {
+            match result {
+                OsIpcSelectionResult::DataReceived(_, message) => break message,
+                OsIpcSelectionResult::ChannelClosed(_) => panic!("the receiver was closed"),
+            }
+        }
+    };
+    assert!(message.to::<()>().is_err_and(|e| !e.is_receivers_fault()));
+}
+
+/// Set in the process that the test below starts for itself: it limits its address space.
+const ALONE: &str = "PRECK_TEST_ADDRESS_SPACE";
+
+/// Give this process `more` bytes of address space beyond what it has.
+fn leave_address_space(more: u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let used: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmSize:"))
+        .and_then(|size| size.trim().strip_suffix(" kB")?.parse().ok())
+        .unwrap();
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_AS, &mut limit), 0);
+        limit.rlim_cur = (used * 1024 + more) as libc::rlim_t;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &limit), 0);
+    }
+}
+
+#[test]
+fn a_receiver_read_by_itself_needs_memory_only_for_what_arrives() {
+    if std::env::var_os(ALONE).is_none() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = "a_receiver_read_by_itself_needs_memory_only_for_what_arrives";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("{module}::{name}"), "--exact", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && printed.contains("1 passed"),
+            "{printed}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (sender, receiver) = channel().unwrap();
+    // Much is stated and little sent.
+    {
+        let (rest_sender, rest_receiver) = channel().unwrap();
+        send_first(
+            &sender,
+            MAX_MESSAGE_LEN,
+            b"first",
+            &[rest_receiver.fd.get()],
+        );
+        send_packet(&rest_sender, &[0; 1024], &[]);
+    }
+    // Much is sent in full. The sender has its data and its thread before the limit.
+    let data = vec![7u8; 200 << 20];
+    let (go, gone) = std::sync::mpsc::channel();
+    let to = sender.clone();
+    let (ready, running) = std::sync::mpsc::channel();
+    let send = std::thread::spawn(move || {
+        ready.send(()).unwrap();
+        gone.recv().unwrap();
+        to.send(&data, vec![], vec![]).is_err()
+    });
+    // A thread needs address space to start.
+    running.recv().unwrap();
+
+    leave_address_space(64 << 20);
+    let message = receiver.recv().unwrap();
+    assert!(message.to::<()>().is_err_and(|e| !e.is_receivers_fault()));
+    go.send(()).unwrap();
+    let message = receiver.recv().unwrap();
+    assert!(message.to::<()>().is_err_and(|e| e.is_receivers_fault()));
+    assert!(send.join().unwrap());
+}
+
 /// The descriptors of this process that stand for this process: what `SO_PASSPIDFD` gives.
 fn descriptors_of_this_process() -> usize {
     let own = format!("Pid:\t{}\n", std::process::id());
@@ -410,7 +599,6 @@ fn descriptors_of_this_process() -> usize {
 
 #[test]
 fn control_data_that_is_not_descriptors_is_not_taken_for_them() {
-    const SO_PASSPIDFD: c_int = 76;
     let (sender, receiver) = channel().unwrap();
     let on: c_int = 1;
     let set = |option| unsafe {

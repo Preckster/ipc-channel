@@ -8,7 +8,8 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`,
-// `untrusted-message`, `read-signal` and `unfinished-message`.
+// `untrusted-message`, `read-signal` and `unfinished-message`,
+// `unreadable-cause`.
 
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
@@ -52,11 +53,28 @@ mod sealed;
 #[cfg(all(test, target_os = "linux"))]
 mod signal_tests;
 #[cfg(all(test, target_os = "linux"))]
+mod turn_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod untrusted_tests;
 
 use self::partial::{Partial, Unfinished};
 
 const MAX_FDS_IN_CMSG: u32 = 64;
+
+/// At most this many descriptors arrived of a message whose control data was cut, and nothing
+/// else: the buffer had room for more, so it is this process that could not take the rest. A
+/// sender can fill the buffer (with too many descriptors, or with control data that options on
+/// its socket add), and then the cut is its doing. With `SO_PASSPIDFD` Linux adds a message
+/// after the descriptors, and drops it whole, with the cut marked, if 59 or 60 came.
+const MOST_FDS_OF_A_CUT_OF_OURS: usize = MAX_FDS_IN_CMSG as usize - 6;
+
+/// Whether `error` says that this process has no memory, or no room, left.
+fn is_out_of_room(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOMEM | libc::ENOBUFS | libc::ENOSPC | libc::EAGAIN | libc::ENFILE)
+    )
+}
 
 /// Linux's control message of `SO_PASSPIDFD`, which `libc` does not name. No other system
 /// gives this number to a message of a socket of this kind.
@@ -150,8 +168,14 @@ struct PollEntry {
     pub fd: RawFd,
     /// Whom the channel's unfinished messages count against.
     group: Group,
+    /// The process's own channel, which is never held for its group.
+    own: bool,
     /// The message of this channel that has not all arrived yet.
     unfinished: Option<Box<Unfinished>>,
+    /// Whether the channel is in the set's list of held channels.
+    held: bool,
+    /// What the channel has given in its latest share of a turn.
+    taken: partial::Taken,
 }
 
 #[derive(Debug)]
@@ -532,6 +556,17 @@ pub struct OsIpcReceiverSet {
     events: Events,
     /// The channels with an unfinished message.
     waiting: Vec<Token>,
+    /// The channels that are not read while their group has as many unfinished messages as
+    /// it may, in the order in which they were to be read.
+    held: Vec<Token>,
+    /// The channels that still had something when their turn ended (topic `fair-turn`).
+    left: Vec<Token>,
+    /// The number of the running share of a turn, to count what a channel has given in it.
+    share: u64,
+    /// `MOST_MESSAGES_IN_A_SHARE`, but for a test.
+    share_messages: usize,
+    /// `MOST_BYTES_IN_A_SHARE`, but for a test.
+    share_bytes: usize,
     /// Whether there is something to read of which no event will tell.
     more: bool,
     stall_limit: Option<Duration>,
@@ -541,6 +576,9 @@ pub struct OsIpcReceiverSet {
     most_reads: usize,
     /// How many dropped messages have been written to standard error.
     drops_written: u32,
+    /// How many reads of unfinished messages the set has made.
+    #[cfg(test)]
+    pipe_reads: usize,
 }
 
 impl Drop for OsIpcReceiverSet {
@@ -561,11 +599,18 @@ impl OsIpcReceiverSet {
             pollfds: HashMap::with_hasher(fx),
             events: Events::with_capacity(10),
             waiting: Vec::new(),
+            held: Vec::new(),
+            left: Vec::new(),
+            share: 0,
+            share_messages: partial::MOST_MESSAGES_IN_A_SHARE,
+            share_bytes: partial::MOST_BYTES_IN_A_SHARE,
             more: false,
             stall_limit: stall_limit(),
             most_at_first: partial::MOST_AT_FIRST,
             most_reads: MOST_READS_IN_A_PASS,
             drops_written: 0,
+            #[cfg(test)]
+            pipe_reads: 0,
         })
     }
 
@@ -585,13 +630,25 @@ impl OsIpcReceiverSet {
             id: last_index,
             fd,
             group,
+            own: false,
             unfinished: None,
+            held: false,
+            taken: partial::Taken::default(),
         };
         self.poll
             .registry()
             .register(&mut SourceFd(&fd), fd_token, Interest::READABLE)?;
         self.pollfds.insert(fd_token, poll_entry);
         Ok(last_index)
+    }
+
+    /// Like `add`, for a receiver that this process made itself and that no other process
+    /// writes into. It is never held for the unfinished messages of a group.
+    pub(crate) fn add_own(&mut self, receiver: OsIpcReceiver) -> Result<u64, UnixError> {
+        let token = Token(receiver.fd.get() as usize);
+        let id = self.add(receiver)?;
+        self.pollfds.get_mut(&token).expect("just added").own = true;
+        Ok(id)
     }
 
     pub fn select(&mut self) -> Result<Vec<OsIpcSelectionResult>, UnixError> {
@@ -972,14 +1029,18 @@ impl OsIpcSharedMemory {
         OsIpcSharedMemory { ptr, length, store }
     }
 
-    /// The region that arrived as `fd`, which is closed if the region cannot be used.
-    unsafe fn from_fd(fd: c_int) -> Option<OsIpcSharedMemory> {
+    /// The region that arrived as `fd`, which is closed if the region cannot be used. The
+    /// error says whether that is because this process has no room to map it.
+    unsafe fn from_fd(fd: c_int) -> Result<OsIpcSharedMemory, bool> {
         let store = BackingStore::from_fd(fd);
         let length = store
             .size_of_received()
-            .filter(|&length| length <= MAX_SHARED_LEN)?;
-        let ptr = store.try_map_file(length)?;
-        Some(OsIpcSharedMemory::from_raw_parts(ptr, length, store))
+            .filter(|&length| length <= MAX_SHARED_LEN)
+            .ok_or(false)?;
+        let Some(ptr) = store.try_map_file(length) else {
+            return Err(is_out_of_room(&io::Error::last_os_error()));
+        };
+        Ok(OsIpcSharedMemory::from_raw_parts(ptr, length, store))
     }
 
     pub fn from_byte(byte: u8, length: usize) -> OsIpcSharedMemory {
@@ -1108,6 +1169,8 @@ fn recv_first(fd: c_int, blocking_mode: BlockingMode) -> Result<First, UnixError
     // Whether the message is one that cannot be read: a descriptor of it is missing or
     // cannot be used, or its lengths are not what this library sends.
     let mut unreadable = false;
+    // Whether this process could not take something of it, for a cause of its own.
+    let mut untaken = false;
     let mut shared_length = 0usize;
 
     // First fragments begins with a header recording the total data length.
@@ -1148,11 +1211,13 @@ fn recv_first(fd: c_int, blocking_mode: BlockingMode) -> Result<First, UnixError
         // can have set options on it that add other control data, of which a process's number
         // or a user's would be taken for descriptors.
         let mut control = CMSG_FIRSTHDR(&cmsg.msghdr);
+        let (mut descriptors, mut other_control) = (0, false);
         while !control.is_null() {
             let fds = CMSG_DATA(control) as *const c_int;
             let count =
                 ((*control).cmsg_len as usize - CMSG_LEN(0) as usize) / mem::size_of::<c_int>();
             if (*control).cmsg_level == SOL_SOCKET && (*control).cmsg_type == libc::SCM_RIGHTS {
+                descriptors += count;
                 for index in 0..count {
                     let fd = fds.add(index).read_unaligned();
                     if is_socket(fd) {
@@ -1160,22 +1225,32 @@ fn recv_first(fd: c_int, blocking_mode: BlockingMode) -> Result<First, UnixError
                         continue;
                     }
                     match OsIpcSharedMemory::from_fd(fd) {
-                        Some(region) => {
+                        Ok(region) => {
                             shared_length = shared_length.saturating_add(region.length);
                             shared_memory_regions.push(region);
                         },
-                        None => unreadable = true,
+                        Err(false) => unreadable = true,
+                        Err(true) => untaken = true,
                     }
                 }
-            } else if (*control).cmsg_level == SOL_SOCKET && (*control).cmsg_type == SCM_PIDFD {
-                // A descriptor too, which nobody asked for.
-                libc::close(fds.read_unaligned());
+            } else {
+                other_control = true;
+                if (*control).cmsg_level == SOL_SOCKET && (*control).cmsg_type == SCM_PIDFD {
+                    // A descriptor too, which nobody asked for.
+                    libc::close(fds.read_unaligned());
+                }
             }
             control = CMSG_NXTHDR(&cmsg.msghdr, control);
         }
         // The kernel cuts the control data short, and closes what is left over, when this
         // process is at its limit on open descriptors (`EMFILE` is not reported).
-        unreadable |= cmsg.msghdr.msg_flags & libc::MSG_CTRUNC != 0;
+        if cmsg.msghdr.msg_flags & libc::MSG_CTRUNC != 0 {
+            if other_control || descriptors > MOST_FDS_OF_A_CUT_OF_OURS {
+                unreadable = true;
+            } else {
+                untaken = true;
+            }
+        }
         unreadable |= shared_length > MAX_SHARED_LEN;
 
         // A packet without a whole header, or of another length than it states.
@@ -1192,6 +1267,9 @@ fn recv_first(fd: c_int, blocking_mode: BlockingMode) -> Result<First, UnixError
     // nobody receives it. The channel itself stays in step, one datagram for each first fragment.
     if unreadable {
         return Ok(First::Whole(IpcMessage::unreadable()));
+    }
+    if untaken {
+        return Ok(First::Whole(IpcMessage::untaken()));
     }
 
     if total_size == main_data_buffer.len() {

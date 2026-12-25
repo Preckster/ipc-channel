@@ -16,7 +16,9 @@
 //! is started with `--nocapture`, so the lines are in the output of `cargo test`.
 
 use std::env;
+use std::ffi::c_void;
 use std::io;
+use std::mem;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -26,12 +28,21 @@ use windows::core::HRESULT;
 use windows::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, ERROR_TIMEOUT,
 };
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+};
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::super::broker;
+use super::super::tests::send_stated_data;
 use super::super::{
-    channel, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver, OsIpcSender, WinIpcError,
+    channel, write_buf, AtomicMode, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver, OsIpcSender,
+    WinIpcError,
 };
 use super::{accept, big_data, PATIENCE};
+use crate::ipc::IpcMessage;
+use crate::platform::limits::MAX_MESSAGE_LEN;
 use crate::test::{get_channel_name_arg, spawn_server};
 
 /// How long a `send` of a large message may take to return once its receiver is gone. The
@@ -137,6 +148,62 @@ fn send_large_on_a_thread(sender: OsIpcSender) -> (mpsc::Receiver<Sent>, OsIpcRe
         let _ = outcome_sender.send((result, started.elapsed()));
     });
     (outcome, reply_receiver)
+}
+
+/// Put this process into a job that lets it commit `most` bytes and no more.
+fn limit_memory(most: usize) {
+    unsafe {
+        let job = CreateJobObjectW(None, None).expect("a job");
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = most;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const c_void,
+            mem::size_of_val(&limits) as u32,
+        )
+        .expect("the limit is set");
+        AssignProcessToJobObject(job, GetCurrentProcess()).expect("the process is in the job");
+    }
+}
+
+fn is_receivers(message: IpcMessage) -> bool {
+    message
+        .to::<()>()
+        .expect_err("a message that does not read")
+        .is_receivers_fault()
+}
+
+/// Data that is stated and does not come takes no memory, so its end is the sender's doing.
+#[test]
+fn a_stated_length_alone_is_not_a_shortage_of_the_receiver() {
+    const TEST: &str = "a_stated_length_alone_is_not_a_shortage_of_the_receiver";
+    if !is_alone() {
+        return run_alone(TEST);
+    }
+    let (sender, receiver) = channel().unwrap();
+    limit_memory(256 << 20);
+    let rest_sender = send_stated_data(&sender, MAX_MESSAGE_LEN as u64);
+    write_buf(&rest_sender.handle, &[0; 1024], AtomicMode::Atomic).unwrap();
+    drop(rest_sender);
+    assert!(!is_receivers(receiver.recv().unwrap()));
+}
+
+/// Data that comes and finds no memory is the receiver's shortage.
+#[test]
+fn no_memory_for_data_that_arrives_is_the_receivers_shortage() {
+    const TEST: &str = "no_memory_for_data_that_arrives_is_the_receivers_shortage";
+    if !is_alone() {
+        return run_alone(TEST);
+    }
+    let (sender, receiver) = channel().unwrap();
+    let data = vec![7u8; 300 << 20];
+    // Room for what the sender holds, and not for as much again.
+    limit_memory(556 << 20);
+    let send = thread::spawn(move || sender.send(&data, vec![], vec![]).is_err());
+    assert!(is_receivers(receiver.recv().unwrap()));
+    assert!(send.join().unwrap());
 }
 
 fn code_of(error: &WinIpcError) -> HRESULT {

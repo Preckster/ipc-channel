@@ -22,14 +22,18 @@ use std::time::{Duration, Instant};
 
 use windows::core::PCSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, CompareObjectHandles, DuplicateHandle, DUPLICATE_HANDLE_OPTIONS,
-    ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, ERROR_NO_SYSTEM_RESOURCES,
-    HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, CompareObjectHandles, DuplicateHandle, GetLastError, SetLastError,
+    DUPLICATE_HANDLE_OPTIONS, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_COMMITMENT_LIMIT,
+    ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_ENOUGH_QUOTA,
+    ERROR_NOT_FOUND, ERROR_NO_SYSTEM_RESOURCES, ERROR_OUTOFMEMORY, ERROR_TOO_MANY_OPEN_FILES,
+    HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_OVERLAPPED, FILE_GENERIC_WRITE, PIPE_ACCESS_DUPLEX,
 };
-use windows::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE, SEC_RESERVE};
+use windows::Win32::System::Memory::{
+    CreateFileMappingA, VirtualQuery, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, SEC_RESERVE,
+};
 use windows::Win32::System::Pipes::{CreateNamedPipeA, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE};
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess, GetProcessHandleCount};
 use windows::Win32::System::IO::CreateIoCompletionPort;
@@ -55,6 +59,9 @@ mod child_channel;
 
 #[path = "read_no_packet_tests.rs"]
 mod read_no_packet;
+
+#[path = "set_no_packet_tests.rs"]
+mod set_no_packet;
 
 /// An object to have a handle to. Any kind will do: the table does not look at it.
 fn new_event() -> WinHandle {
@@ -585,9 +592,50 @@ fn a_region_that_is_not_as_long_as_stated_is_refused() {
     });
 }
 
+#[test]
+fn a_region_is_mapped_no_further_than_stated() {
+    let (sender, receiver) = channel().unwrap();
+    send_region(&sender, &section(64 << 20, 0), 4096);
+    let message = receiver.recv().unwrap();
+    let region = &message.os_ipc_shared_memory_regions[0];
+    let mut information = MEMORY_BASIC_INFORMATION::default();
+    let written = unsafe {
+        VirtualQuery(
+            Some(region.as_ptr().cast()),
+            &mut information,
+            mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    assert_ne!(written, 0);
+    assert_eq!(information.RegionSize, 4096);
+}
+
+#[test]
+fn a_shortage_is_told_apart_by_its_code() {
+    let receivers = |code: WIN32_ERROR| {
+        let error = WinIpcError::from(windows::core::Error::from_hresult(code.to_hresult()));
+        super::refused(&error)
+            .to::<()>()
+            .expect_err("a message that does not read")
+            .is_receivers_fault()
+    };
+    for code in [
+        ERROR_TOO_MANY_OPEN_FILES,
+        ERROR_NOT_ENOUGH_MEMORY,
+        ERROR_OUTOFMEMORY,
+        ERROR_NO_SYSTEM_RESOURCES,
+        ERROR_COMMITMENT_LIMIT,
+    ] {
+        assert!(receivers(code), "{code:?}");
+    }
+    for code in [ERROR_INVALID_DATA, ERROR_BROKEN_PIPE, ERROR_ACCESS_DENIED] {
+        assert!(!receivers(code), "{code:?}");
+    }
+}
+
 /// A message whose data, `stated` bytes, is to come through a channel of its own. Returns the
 /// sending end of that channel, into which nothing was written.
-fn send_stated_data(sender: &OsIpcSender, stated: u64) -> OsIpcSender {
+pub(super) fn send_stated_data(sender: &OsIpcSender, stated: u64) -> OsIpcSender {
     let (rest_sender, rest_receiver) = channel().unwrap();
     let handle = rest_receiver.reader.into_inner().handle.take();
     let tickets = broker::deposit(vec![Transfer::Move(handle)], None).unwrap();
@@ -920,6 +968,59 @@ fn a_message_that_comes_as_its_read_is_given_up_is_not_lost() {
     sender.send(b"second", vec![], vec![]).unwrap();
     assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"first");
     assert_eq!(receiver.try_recv_timeout(PATIENCE).unwrap().data, b"second");
+}
+
+thread_local! {
+    /// What happens after the next wait for a read on this thread, before its result is used.
+    static AFTER_READ_WAIT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+/// Called where a read has been waited for. The result of the wait is in the thread's last
+/// error, so that is put back.
+pub(super) fn after_read_wait() {
+    if let Some(happen) = AFTER_READ_WAIT.take() {
+        let error = unsafe { GetLastError() };
+        happen();
+        unsafe { SetLastError(error) };
+    }
+}
+
+/// `give_up` finds no message, and one arrives just after its wait: it ends the read before the
+/// read is cancelled or left in flight. The message is then received, and nothing waits for ever.
+fn assert_a_late_message_is_received(
+    give_up: fn(&OsIpcReceiver) -> Result<IpcMessage, super::WinIpcError>,
+) {
+    let (sender, receiver) = channel().unwrap();
+    let late = sender.clone();
+    let (done, result) = mpsc::channel();
+    // On a thread of its own: a read that stands still fails the test and does not hold it.
+    thread::spawn(move || {
+        AFTER_READ_WAIT.set(Some(Box::new(move || {
+            late.send(b"late", vec![], vec![]).unwrap();
+        })));
+        assert!(matches!(
+            give_up(&receiver),
+            Err(super::WinIpcError::NoData)
+        ));
+        done.send(receiver.recv().unwrap().data).unwrap();
+    });
+    let data = result
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the message is received");
+    assert_eq!(data, b"late");
+    drop(sender);
+}
+
+#[test]
+fn a_message_that_comes_after_the_time_has_run_out_is_received() {
+    assert_a_late_message_is_received(|receiver| {
+        receiver.try_recv_timeout(Duration::from_millis(10))
+    });
+}
+
+#[test]
+fn a_message_that_comes_after_a_read_found_nothing_is_received() {
+    assert_a_late_message_is_received(OsIpcReceiver::try_recv);
 }
 
 thread_local! {
