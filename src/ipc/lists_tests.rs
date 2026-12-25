@@ -1,7 +1,7 @@
 // Added in the fork Preckster/ipc-channel: see PRECK.md, topic `send-lists`.
 
 //! The lists of a thread are empty after a message that was not sent or read to
-//! its end.
+//! its end, and a message takes nothing that was in them before it.
 
 use super::*;
 use serde_core::ser::SerializeTuple;
@@ -71,6 +71,37 @@ fn a_send_that_fails_leaves_the_lists_empty() {
 #[test]
 fn a_send_that_panics_leaves_the_lists_empty() {
     send_ends_early(true);
+}
+
+/// Sends a message with no channel and no region, and takes what arrives as it is.
+fn send_plain() -> IpcMessage {
+    let (sender, receiver) = channel::<u8>().unwrap();
+    sender.send(7).unwrap();
+    receiver.os_receiver.recv().unwrap()
+}
+
+#[test]
+fn a_send_takes_no_region_that_was_serialized_before_it() {
+    postcard::to_stdvec(&IpcSharedMemory::from_bytes(b"region")).unwrap();
+
+    assert_eq!(send_plain().os_ipc_shared_memory_regions.len(), 0);
+}
+
+#[test]
+fn a_send_takes_no_sender_that_was_serialized_before_it() {
+    let (stray, _stray_receiver) = channel::<u8>().unwrap();
+    postcard::to_stdvec(&stray).unwrap();
+
+    assert_eq!(send_plain().os_ipc_channels.len(), 0);
+}
+
+#[test]
+fn a_receiver_serialized_outside_a_send_is_closed_by_the_next_send() {
+    let (sender, receiver) = channel::<u8>().unwrap();
+    postcard::to_stdvec(&receiver).unwrap();
+
+    assert_eq!(send_plain().os_ipc_channels.len(), 0);
+    assert!(sender.send(1).is_err());
 }
 
 #[test]
