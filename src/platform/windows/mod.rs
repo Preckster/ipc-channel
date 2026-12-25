@@ -9,7 +9,8 @@
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
 // `large-send`, `receiver-set-drop`, `read-event`, `receiver-refused`, `transit-bound`,
-// `packet-is-a-hint` and `read-no-packet`.
+// `packet-is-a-hint` and `read-no-packet`,
+// `unreadable-cause`.
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use postcard;
@@ -41,9 +42,10 @@ use windows::{
         Foundation::{
             CloseHandle, CompareObjectHandles, DuplicateHandle, GetLastError,
             DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS,
-            ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
-            ERROR_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-            WAIT_TIMEOUT,
+            ERROR_BROKEN_PIPE, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE,
+            ERROR_IO_PENDING, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_NO_DATA,
+            ERROR_NO_SYSTEM_RESOURCES, ERROR_OUTOFMEMORY, ERROR_PIPE_CONNECTED,
+            ERROR_TOO_MANY_OPEN_FILES, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
             CreateFileA, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
@@ -1156,10 +1158,20 @@ impl MessageReader {
     fn read_raw_sized(mut self, size: usize) -> Result<Vec<u8>, WinIpcError> {
         assert!(self.read_buf.is_empty());
 
-        if self.read_buf.try_reserve_exact(size).is_err() {
-            return Err(too_long("data").into());
-        }
         while self.read_buf.len() < size {
+            // Grows with what arrives, not with what the sender says is still to come.
+            let len = self.read_buf.len();
+            if self.read_buf.capacity() == len {
+                let more = len.max(PIPE_BUFFER_SIZE).min(size - len);
+                if self.read_buf.try_reserve_exact(more).is_err() {
+                    // This process's own shortage, not the sender's: see `refused`.
+                    return Err(WinError::new(
+                        ERROR_NOT_ENOUGH_MEMORY.to_hresult(),
+                        "no memory for the data of a message",
+                    )
+                    .into());
+                }
+            }
             // Because our handle is asynchronous, we have to do a two-part read --
             // first issue the operation, then wait for its completion.
             match self.start_read() {
@@ -1315,7 +1327,7 @@ impl OsIpcReceiver {
                 Ok(None) => {},
                 Err(WinIpcError::ChannelClosed) => return Err(WinIpcError::ChannelClosed),
                 // As in `select()`: an error for that message, not for the channel.
-                Err(_) => return Ok(IpcMessage::unreadable()),
+                Err(error) => return Ok(refused(&error)),
             }
 
             // Then, issue a read if we don't have one already in flight.
@@ -1953,7 +1965,7 @@ impl OsIpcReceiverSet {
                             closed = true;
                             break;
                         },
-                        Err(_) => IpcMessage::unreadable(),
+                        Err(error) => refused(&error),
                     };
                     win32_trace!(
                         "[# {:?}] receiver {:?} ({}) got a message",
@@ -2098,7 +2110,7 @@ impl OsIpcReceiverSet {
                             closed = true;
                             break;
                         },
-                        Err(_) => IpcMessage::unreadable(),
+                        Err(error) => refused(&error),
                     };
                     win32_trace!(
                         "[# {:?}] receiver {:?} ({}) got a message",
@@ -2291,7 +2303,9 @@ impl OsIpcSharedMemory {
 
     fn from_handle(handle: WinHandle, length: usize) -> Result<OsIpcSharedMemory, WinError> {
         unsafe {
-            let address = MapViewOfFile(handle.as_raw(), FILE_MAP_ALL_ACCESS, 0, 0, 0);
+            // As long as stated and no longer: a section can be far larger than what its
+            // sender says. A length of 0 would map all of it.
+            let address = MapViewOfFile(handle.as_raw(), FILE_MAP_ALL_ACCESS, 0, 0, length.max(1));
             if address.Value.is_null() {
                 return Err(WinError::from_thread());
             }
@@ -2384,6 +2398,29 @@ pub enum WinIpcError {
     ChannelClosed,
     #[error("No Data.")]
     NoData,
+}
+
+/// A message that could not be taken, with whose doing that is: this process's when it has no
+/// memory, handle or other resource left (to map a region or to read the data of a large
+/// message), else the sender's.
+fn refused(error: &WinIpcError) -> IpcMessage {
+    let out_of_room = [
+        ERROR_TOO_MANY_OPEN_FILES,
+        ERROR_NOT_ENOUGH_MEMORY,
+        ERROR_OUTOFMEMORY,
+        ERROR_NO_SYSTEM_RESOURCES,
+        ERROR_COMMITMENT_LIMIT,
+    ];
+    match error {
+        WinIpcError::WinError(error)
+            if out_of_room
+                .iter()
+                .any(|code| error.code() == code.to_hresult()) =>
+        {
+            IpcMessage::untaken()
+        },
+        _ => IpcMessage::unreadable(),
+    }
 }
 
 impl WinIpcError {

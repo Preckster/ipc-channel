@@ -6,6 +6,8 @@
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
+//
+// Changed in the fork Preckster/ipc-channel: see PRECK.md, topic `unreadable-cause`.
 
 #![doc = include_str!("../README.md")]
 //!
@@ -40,6 +42,6 @@ pub mod router;
 #[cfg(test)]
 mod test;
 
-pub use error::{IpcError, SerDeError, TryRecvError, TrySelectError};
+pub use error::{IpcError, SerDeError, TryRecvError, TrySelectError, RECEIVERS_FAULT};
 #[cfg(all(not(feature = "force-inprocess"), target_os = "macos"))]
 pub use platform::set_bootstrap_prefix;

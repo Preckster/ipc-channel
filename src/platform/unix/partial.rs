@@ -61,8 +61,10 @@ enum Step {
     Complete,
     /// Nothing is there, and the read was not to wait.
     Empty,
-    /// The message cannot be had.
+    /// The message cannot be had, because of its sender.
     Broken,
+    /// The message cannot be had: this process has no memory for it.
+    NoRoom,
 }
 
 impl Partial {
@@ -84,7 +86,7 @@ impl Partial {
             // Grows with what arrives, not with what the sender says is still to come.
             let new = cmp::min(self.total, cmp::max(len + want, len.saturating_mul(2)));
             if self.buffer.try_reserve_exact(new - len).is_err() {
-                return Step::Broken;
+                return Step::NoRoom;
             }
         }
         loop {
@@ -111,10 +113,15 @@ impl Partial {
                 // The channel is one that the sender made: what is wrong with it, its early end
                 // too, is wrong with this message only.
                 cmp::Ordering::Equal => return Step::Broken,
-                cmp::Ordering::Less => match io::Error::last_os_error().kind() {
-                    io::ErrorKind::Interrupted => {},
-                    io::ErrorKind::WouldBlock => return Step::Empty,
-                    _ => return Step::Broken,
+                cmp::Ordering::Less => {
+                    let error = io::Error::last_os_error();
+                    match error.kind() {
+                        io::ErrorKind::Interrupted => {},
+                        io::ErrorKind::WouldBlock => return Step::Empty,
+                        // The socket is the sender's choice, and so is the error: not
+                        // even "no room" says anything of this process.
+                        _ => return Step::Broken,
+                    }
                 },
             }
         }
@@ -126,19 +133,12 @@ impl Partial {
 
     /// Wait for the whole message, as a receiver that is read by itself does.
     pub(super) fn read_to_the_end(mut self) -> IpcMessage {
-        // All of it at once: there is one such message for each thread that waits.
-        if self
-            .buffer
-            .try_reserve_exact(self.total - self.buffer.len())
-            .is_err()
-        {
-            return IpcMessage::unreadable();
-        }
         loop {
             match self.read(0) {
                 Step::More => {},
                 Step::Complete => return self.message(),
                 Step::Empty | Step::Broken => return IpcMessage::unreadable(),
+                Step::NoRoom => return IpcMessage::untaken(),
             }
         }
     }
@@ -376,6 +376,10 @@ impl OsIpcReceiverSet {
                 self.take_unfinished(token);
                 Some(IpcMessage::unreadable())
             },
+            Step::NoRoom => {
+                self.take_unfinished(token);
+                Some(IpcMessage::untaken())
+            },
             Step::More | Step::Empty => {
                 if matches!(step, Step::More) {
                     // No new event will tell of what is left.
@@ -389,7 +393,9 @@ impl OsIpcReceiverSet {
                         .register(&mut SourceFd(&fd), Token(fd as usize), Interest::READABLE)
                         .is_err()
                     {
-                        self.give_up(token, "it cannot be watched", turn);
+                        // No room left in the poll: not the sender's doing.
+                        let message = IpcMessage::untaken();
+                        self.give_up_as(token, message, "it cannot be watched", turn);
                         return None;
                     }
                     unfinished.watched = true;
@@ -523,6 +529,11 @@ impl OsIpcReceiverSet {
     /// Drop the unfinished message of `token`. Its channel gets one message that cannot be
     /// read, and its sender finds nobody who receives the rest.
     fn give_up(&mut self, token: Token, why: &str, turn: &mut Turn) {
+        self.give_up_as(token, IpcMessage::unreadable(), why, turn);
+    }
+
+    /// [`give_up`](Self::give_up), with `message` as what its channel gets.
+    fn give_up_as(&mut self, token: Token, message: IpcMessage, why: &str, turn: &mut Turn) {
         let unfinished = self.take_unfinished(token);
         if self.drops_written < MOST_DROPS_WRITTEN {
             self.drops_written += 1;
@@ -536,7 +547,7 @@ impl OsIpcReceiverSet {
             );
         }
         drop(unfinished);
-        self.deliver(token, IpcMessage::unreadable(), turn);
+        self.deliver(token, message, turn);
         turn.freed.push(token);
     }
 
