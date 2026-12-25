@@ -55,7 +55,9 @@ struct EmptiedAtEnd<T: 'static>(&'static LocalKey<RefCell<Vec<T>>>);
 
 impl<T: 'static> Drop for EmptiedAtEnd<T> {
     fn drop(&mut self) {
-        drop(self.0.take());
+        // At the end of a thread the list can be gone already. A `send` from a
+        // destructor then panics, and a second panic here would end the process.
+        let _ = self.0.try_with(RefCell::take);
     }
 }
 
