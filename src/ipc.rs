@@ -439,9 +439,27 @@ impl IpcReceiverSet {
     where
         T: for<'de> Deserialize<'de> + Serialize,
     {
-        #[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
+        #[cfg(all(
+            not(feature = "force-inprocess"),
+            any(
+                target_os = "linux",
+                target_os = "openbsd",
+                target_os = "freebsd",
+                target_os = "illumos",
+                target_os = "windows",
+            )
+        ))]
         return Ok(self.os_receiver_set.add_own(receiver.os_receiver)?);
-        #[cfg(not(all(not(feature = "force-inprocess"), target_os = "windows")))]
+        #[cfg(not(all(
+            not(feature = "force-inprocess"),
+            any(
+                target_os = "linux",
+                target_os = "openbsd",
+                target_os = "freebsd",
+                target_os = "illumos",
+                target_os = "windows",
+            )
+        )))]
         self.add(receiver)
     }
 
@@ -478,6 +496,7 @@ impl IpcReceiverSet {
                 target_os = "openbsd",
                 target_os = "freebsd",
                 target_os = "illumos",
+                target_os = "windows",
             )
         ))]
         return Ok(self
@@ -490,6 +509,7 @@ impl IpcReceiverSet {
                 target_os = "openbsd",
                 target_os = "freebsd",
                 target_os = "illumos",
+                target_os = "windows",
             )
         )))]
         {
