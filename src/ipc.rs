@@ -8,8 +8,7 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
-// `receiver-refused` and `unfinished-message`,
-// `unreadable-cause`.
+// `receiver-refused`, `unfinished-message`, `unreadable-cause` and `send-lists`.
 
 use crate::error::SerDeError;
 pub use crate::platform::Group;
@@ -27,10 +26,14 @@ use std::fmt::{self, Debug, Formatter};
 use std::io;
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::thread::LocalKey;
 use std::time::Duration;
 
 #[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
 mod handle;
+
+#[cfg(test)]
+mod lists_tests;
 
 thread_local! {
     static OS_IPC_CHANNELS_FOR_DESERIALIZATION: RefCell<Vec<Option<OsOpaqueIpcChannel>>> =
@@ -43,6 +46,16 @@ thread_local! {
 
     static OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION: RefCell<Vec<OsIpcSharedMemory>> =
         const { RefCell::new(Vec::new()) }
+}
+
+/// Empties one of the lists above when it is dropped, so that nothing stays in
+/// it when serializing or reading a message ends early, by an error or a panic.
+struct EmptiedAtEnd<T: 'static>(&'static LocalKey<RefCell<Vec<T>>>);
+
+impl<T: 'static> Drop for EmptiedAtEnd<T> {
+    fn drop(&mut self) {
+        drop(self.0.take());
+    }
 }
 
 /// Create a connected [IpcSender] and [IpcReceiver] that
@@ -325,21 +338,14 @@ where
 
     /// Send data across the channel to the receiver.
     pub fn send(&self, data: T) -> Result<(), IpcError> {
-        OS_IPC_CHANNELS_FOR_SERIALIZATION.with(|os_ipc_channels_for_serialization| {
-            OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION.with(
-                |os_ipc_shared_memory_regions_for_serialization| {
-                    let bytes = postcard::to_stdvec(&data).map_err(SerDeError::from)?;
-                    let os_ipc_channels = os_ipc_channels_for_serialization.take();
-                    let os_ipc_shared_memory_regions =
-                        os_ipc_shared_memory_regions_for_serialization.take();
-                    Ok(self.os_sender.send(
-                        &bytes[..],
-                        os_ipc_channels,
-                        os_ipc_shared_memory_regions,
-                    )?)
-                },
-            )
-        })
+        let _channels = EmptiedAtEnd(&OS_IPC_CHANNELS_FOR_SERIALIZATION);
+        let _regions = EmptiedAtEnd(&OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION);
+        let bytes = postcard::to_stdvec(&data).map_err(SerDeError::from)?;
+        Ok(self.os_sender.send(
+            &bytes[..],
+            OS_IPC_CHANNELS_FOR_SERIALIZATION.take(),
+            OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION.take(),
+        )?)
     }
 
     pub fn to_opaque(self) -> OpaqueIpcSender {
@@ -905,30 +911,18 @@ impl IpcMessage {
                 self.receivers_fault,
             ));
         }
-        OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
-            OS_IPC_SHARED_MEMORY_REGIONS_FOR_DESERIALIZATION.with(
-                |os_ipc_shared_memory_regions_for_deserialization| {
-                    // Setup the thread local memory for deserialization to take it.
-                    *os_ipc_channels_for_deserialization.borrow_mut() =
-                        self.os_ipc_channels.into_iter().map(Some).collect();
-                    *os_ipc_shared_memory_regions_for_deserialization.borrow_mut() = self
-                        .os_ipc_shared_memory_regions
-                        .into_iter()
-                        .map(Some)
-                        .collect();
-
-                    let result = postcard::from_bytes(&self.data).map_err(|e| e.into());
-
-                    // Clear the shared memory
-                    let _ = os_ipc_shared_memory_regions_for_deserialization.take();
-                    let _ = os_ipc_channels_for_deserialization.take();
-
-                    /* Error check comes after doing cleanup,
-                     * since we need the cleanup both in the success and the error cases. */
-                    result
-                },
-            )
-        })
+        let _channels = EmptiedAtEnd(&OS_IPC_CHANNELS_FOR_DESERIALIZATION);
+        let _regions = EmptiedAtEnd(&OS_IPC_SHARED_MEMORY_REGIONS_FOR_DESERIALIZATION);
+        // Setup the thread local memory for deserialization to take it.
+        OS_IPC_CHANNELS_FOR_DESERIALIZATION
+            .set(self.os_ipc_channels.into_iter().map(Some).collect());
+        OS_IPC_SHARED_MEMORY_REGIONS_FOR_DESERIALIZATION.set(
+            self.os_ipc_shared_memory_regions
+                .into_iter()
+                .map(Some)
+                .collect(),
+        );
+        postcard::from_bytes(&self.data).map_err(|e| e.into())
     }
 }
 

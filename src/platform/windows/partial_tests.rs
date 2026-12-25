@@ -926,4 +926,8 @@ fn the_reads_of_a_pass_are_bounded() {
     let reads = set.pipe_reads - before;
     assert!(reads <= MOST_OF_A_GROUP, "{reads}");
     assert!(reads > 0);
+    // The next turn may read them anew.
+    let before = set.pipe_reads;
+    let _ = set.turn(0, &mut Vec::new());
+    assert!(set.pipe_reads > before);
 }
