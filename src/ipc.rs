@@ -9,7 +9,7 @@
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
 // `receiver-refused` and `unfinished-message`,
-// `unreadable-cause`.
+// `unreadable-cause` and `message-size`.
 
 use crate::error::SerDeError;
 pub use crate::platform::Group;
@@ -209,6 +209,20 @@ where
             .recv()?
             .to()
             .map_err(IpcError::SerializationError)
+    }
+
+    /// Blocking receive, with what the message takes of this process's memory: the bytes of its
+    /// data and of its shared memory regions. For a receiver that limits what may wait.
+    pub fn recv_sized(&self) -> Result<(T, usize), IpcError> {
+        let message = self.os_receiver.recv()?;
+        let size = message
+            .os_ipc_shared_memory_regions
+            .iter()
+            .fold(message.data.len(), |size, region| {
+                size.saturating_add(region.len())
+            });
+        let message = message.to().map_err(IpcError::SerializationError)?;
+        Ok((message, size))
     }
 
     /// Non-blocking receive.
