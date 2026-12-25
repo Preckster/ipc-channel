@@ -17,7 +17,7 @@
 //! access the `RouterProxy` methods (via `ROUTER`'s `Deref` for `RouterProxy`.
 //!
 //! A callback that panics does not end the router. The router catches the panic, says so on
-//! standard error, drops that route's callback and never calls it again; the other routes go on.
+//! standard error (for its first 10 panics), drops that route's callback and never calls it again; the other routes go on.
 //! The route's receiver stays open, and what arrives on it is dropped unread. With
 //! `PRECK_IPC_ROUTER_PANIC=abort` in the environment when a router is made, the process is
 //! ended instead, after the same line, so that a test run cannot pass over the fault. A program
@@ -37,6 +37,11 @@ use crate::ipc::{
 };
 use crossbeam_channel::{self, Receiver, Sender};
 use serde_core::{Deserialize, Serialize};
+
+/// A router writes a line for so many panics of callbacks, and no more.
+const MOST_PANIC_LINES: usize = 10;
+/// How many characters of what a panic said the line holds.
+const MOST_PANIC_CHARS: usize = 256;
 
 /// Global object wrapping a `RouterProxy`.
 /// Add routes ([add_typed_route](RouterProxy::add_typed_route)), or convert `IpcReceiver<T>`
@@ -267,6 +272,8 @@ struct Router {
     handlers: HashMap<u64, Route>,
     /// End the process at a callback's panic, after the line about it (for test runs).
     abort_at_panic: bool,
+    /// How many lines about panics have been written.
+    panic_lines: usize,
 }
 
 impl Router {
@@ -282,6 +289,7 @@ impl Router {
             ipc_receiver_set,
             handlers: HashMap::new(),
             abort_at_panic: false,
+            panic_lines: 0,
         })
     }
 
@@ -293,12 +301,12 @@ impl Router {
     /// 2) Call appropriate handler based on message id.
     /// 3) Remove handler once channel closes.
     fn run(&mut self) {
-        loop {
+        'select: loop {
             // Wait for events to come from our select() new channels are added to
             // our ReceiverSet below.
             let results = match self.ipc_receiver_set.select() {
                 Ok(results) => results,
-                Err(_) => break,
+                Err(_) => break 'select,
             };
 
             // Iterate over numerous events that were ready at this time.
@@ -319,7 +327,7 @@ impl Router {
                                 sender
                                     .send(())
                                     .expect("Failed to send comfirmation of shutdown.");
-                                return;
+                                break 'select;
                             },
                         }
                     },
@@ -337,6 +345,10 @@ impl Router {
                     },
                 }
             }
+        }
+        // Dropped one by one here, and not with the router, so that a panic is caught.
+        for (_, route) in std::mem::take(&mut self.handlers) {
+            self.catch(route.message_type, move || drop(route.handler));
         }
     }
 
@@ -358,32 +370,45 @@ impl Router {
         }));
         if let Err(panic) = called {
             let handler = std::mem::replace(&mut route.handler, RouterHandler::Panicked);
-            self.report_panic(message_type, &*panic);
+            self.report_panic(message_type, panic);
             self.catch(message_type, move || drop(handler));
         }
     }
 
     /// Run `run`, a part of the callback of a route for `message_type`, and catch its panic.
-    fn catch(&self, message_type: &str, run: impl FnOnce()) {
+    fn catch(&mut self, message_type: &str, run: impl FnOnce()) {
         if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(run)) {
-            self.report_panic(message_type, &*panic);
+            self.report_panic(message_type, panic);
         }
     }
 
-    fn report_panic(&self, message_type: &str, panic: &(dyn Any + Send)) {
-        let said = panic
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("no message");
-        // Not `eprintln!`, which panics if standard error cannot be written.
-        let _ = writeln!(
-            io::stderr(),
-            "ipc-channel router: the callback of a route for {message_type} panicked: {said}. \
-             The callback is dropped and the other routes go on."
-        );
+    /// Say that a callback panicked, and let go of what the panic carries.
+    fn report_panic(&mut self, message_type: &str, panic: Box<dyn Any + Send>) {
+        if self.panic_lines < MOST_PANIC_LINES {
+            self.panic_lines += 1;
+            let said = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no message");
+            let said = said
+                .char_indices()
+                .nth(MOST_PANIC_CHARS)
+                .map_or(said, |(end, _)| &said[..end]);
+            // Not `eprintln!`, which panics if standard error cannot be written.
+            let _ = writeln!(
+                io::stderr(),
+                "ipc-channel router: the callback of a route for {message_type} panicked: {said}. \
+                 The callback is dropped and the other routes go on."
+            );
+        }
         if self.abort_at_panic {
             std::process::abort();
+        }
+        // The drop of what a panic carries can panic too. What that second panic carries is
+        // never dropped, so that this ends here.
+        if let Err(again) = panic::catch_unwind(AssertUnwindSafe(move || drop(panic))) {
+            std::mem::forget(again);
         }
     }
 }
