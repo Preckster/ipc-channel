@@ -428,7 +428,7 @@ fn dup_handle(handle: &WinHandle) -> Result<WinHandle, WinError> {
     let mut copy = dup_handle_to_process(handle, &WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()))?;
     copy.end = handle.end.clone();
     copy.overlapped = handle.overlapped;
-    copy.from_a_child = handle.from_a_child;
+    copy.close_can_wait = handle.close_can_wait;
     Ok(copy)
 }
 
@@ -470,8 +470,9 @@ struct WinHandle {
     /// Known to be a pipe opened for overlapped reads, on which `ReadFile` returns at once
     /// (topic `discard`). `false` also where that is not known.
     overlapped: bool,
-    /// Deposited by a child, or a copy of one that was (see `close`).
-    from_a_child: bool,
+    /// Deposited by a child, or in a first process a sending end, or a copy of either
+    /// (see `close`).
+    close_can_wait: bool,
 }
 
 unsafe impl Send for WinHandle {}
@@ -483,7 +484,7 @@ impl Default for WinHandle {
             handle: INVALID_HANDLE_VALUE,
             end: None,
             overlapped: false,
-            from_a_child: false,
+            close_can_wait: false,
         }
     }
 }
@@ -500,7 +501,7 @@ impl WinHandle {
             handle,
             end: None,
             overlapped: false,
-            from_a_child: false,
+            close_can_wait: false,
         }
     }
 
@@ -509,7 +510,7 @@ impl WinHandle {
             handle: INVALID_HANDLE_VALUE,
             end: None,
             overlapped: false,
-            from_a_child: false,
+            close_can_wait: false,
         }
     }
 
@@ -1492,7 +1493,11 @@ impl OsIpcSender {
         MAX_FRAGMENT_SIZE
     }
 
-    fn from_handle(handle: WinHandle) -> OsIpcSender {
+    fn from_handle(mut handle: WinHandle) -> OsIpcSender {
+        // A sending end is synchronous (see `close`).
+        if !broker::is_child() {
+            handle.close_can_wait = true;
+        }
         OsIpcSender { handle }
     }
 

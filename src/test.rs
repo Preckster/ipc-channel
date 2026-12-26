@@ -862,9 +862,16 @@ fn try_recv() {
         v => panic!("Expected empty channel err: {v:?}"),
     }
     drop(tx);
-    match rx.try_recv() {
-        Err(crate::TryRecvError::IpcError(crate::IpcError::Disconnected)) => (),
-        v => panic!("Expected disconnected err: {v:?}"),
+    // On Windows the handle of a sender may be closed a moment after the drop.
+    let dropped = Instant::now();
+    loop {
+        match rx.try_recv() {
+            Err(crate::TryRecvError::IpcError(crate::IpcError::Disconnected)) => break,
+            Err(crate::TryRecvError::Empty) if dropped.elapsed() < Duration::from_secs(10) => {
+                thread::yield_now()
+            },
+            v => panic!("Expected disconnected err: {v:?}"),
+        }
     }
 }
 

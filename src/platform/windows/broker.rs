@@ -1034,7 +1034,7 @@ fn deposit_for_child(
         }?;
         let mut copy = WinHandle::new(copy);
         // Set at once: from here on a `?` drops it.
-        copy.from_a_child = true;
+        copy.close_can_wait = true;
         copy.end = Some(given_by_the_child.clone());
         // Here, on the child's own thread and without the lock on the table.
         copy.overlapped = receiving && is_overlapped_pipe(&copy);
