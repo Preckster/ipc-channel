@@ -17,10 +17,8 @@
 //! On a synchronous handle `ReadFile` waits also with an `OVERLAPPED`, and a child can name one
 //! as a receiving end. So only a handle known to be an overlapped pipe is read.
 
-use std::mem::ManuallyDrop;
-use std::thread;
-
-use super::{MessageReader, OsIpcReceiver, WinHandle};
+use super::close::close_elsewhere;
+use super::{MessageReader, OsIpcReceiver};
 
 impl OsIpcReceiver {
     /// Close the receiver, and with it the handles of the next message if the message is here.
@@ -45,7 +43,7 @@ impl MessageReader {
         // A `try_recv` that found nothing left a read in flight.
         self.cancel_io();
         if !self.handle.overlapped {
-            close_elsewhere(self.handle.take());
+            close_elsewhere(self.handle.take().take_raw());
             return;
         }
         loop {
@@ -69,15 +67,4 @@ impl MessageReader {
         self.cancel_io();
         drop(self.take_message(true));
     }
-}
-
-/// Closing the last handle of a synchronous pipe waits for the read or write that is under way
-/// on it, so that is left to a thread that nothing waits for. It lasts until the child that has
-/// the read under way ends, at the latest.
-fn close_elsewhere(handle: WinHandle) {
-    let handle = ManuallyDrop::new(handle);
-    // Without a thread the handle stays open, which is better than waiting.
-    let _ = thread::Builder::new()
-        .name("ipc-discard".into())
-        .spawn(move || drop(ManuallyDrop::into_inner(handle)));
 }
