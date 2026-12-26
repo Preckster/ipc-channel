@@ -278,7 +278,7 @@ impl OsIpcReceiverSet {
                 let ipc_message = match reader.take_message() {
                     Ok(Some(Taken::Whole(ipc_message))) => ipc_message,
                     // The reader waits with the message.
-                    Ok(Some(Taken::Large(large))) => return self.park(reader, large, results),
+                    Ok(Some(Taken::Large(large))) => return self.park(reader, *large, results),
                     Ok(None) => break,
                     Err(WinIpcError::ChannelClosed) => {
                         closed = true;

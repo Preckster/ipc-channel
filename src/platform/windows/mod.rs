@@ -312,7 +312,6 @@ struct OutOfBandMessage {
 struct RecoveredHandles {
     channel_handles: Vec<WinHandle>,
     shmem_handles: Vec<(WinHandle, u64)>, // handle and size
-    big_data_receiver_handle: Option<(WinHandle, u64)>, // handle and size
 }
 
 impl OutOfBandMessage {
@@ -349,13 +348,9 @@ impl OutOfBandMessage {
             .map(|&(_, size)| (next(), size))
             .collect();
         let channel_handles = self.channel_tickets.iter().map(|_| next()).collect();
-        let big_data_receiver_handle = self
-            .big_data_receiver_ticket
-            .map(|(_, size)| (next(), size));
         Ok(RecoveredHandles {
             channel_handles,
             shmem_handles,
-            big_data_receiver_handle,
         })
     }
 }
@@ -680,7 +675,7 @@ struct MessageReader {
 enum Taken {
     Whole(IpcMessage),
     /// A large message whose data is still in its pipe.
-    Large(Large),
+    Large(Box<Large>),
 }
 
 // We need to explicitly declare this, because of the raw pointer
@@ -1069,7 +1064,7 @@ impl MessageReader {
     /// The next message in the buffer. The data of a large one is left in its pipe.
     fn take_message(&mut self) -> Result<Option<Taken>, WinIpcError> {
         if let Some(large) = self.large.take() {
-            return Ok(Some(Taken::Large(*large)));
+            return Ok(Some(Taken::Large(large)));
         }
 
         // Never touch the buffer while it's still mutably aliased by the kernel!
@@ -1127,11 +1122,11 @@ impl MessageReader {
             let pipe = broker::redeem(&[ticket])?
                 .pop()
                 .expect("one handle for each ticket");
-            return Ok(Taken::Large(Large {
+            return Ok(Taken::Large(Box::new(Large {
                 tickets,
                 pipe: MessageReader::new(pipe),
                 size,
-            }));
+            })));
         }
 
         let handles = oob.recover_handles()?;
@@ -1415,7 +1410,7 @@ impl OsIpcReceiver {
             match reader.take_message() {
                 Ok(Some(Taken::Whole(ipc_message))) => return Ok(ipc_message),
                 Ok(Some(Taken::Large(large))) => {
-                    reader.large = Some(Box::new(large));
+                    reader.large = Some(large);
                     continue;
                 },
                 Ok(None) => {},
