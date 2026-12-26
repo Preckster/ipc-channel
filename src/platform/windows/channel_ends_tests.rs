@@ -14,9 +14,12 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::ERROR_NOT_ENOUGH_QUOTA;
+use windows::Win32::Foundation::{ERROR_NOT_ENOUGH_QUOTA, ERROR_WRITE_FAULT};
+use windows::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_NOWAIT};
 
-use super::outbox::{post, Letter, Load, MOST_BYTES_FOR_A_CHILD, MOST_WRITERS_FOR_A_CHILD};
+use super::outbox::{
+    post, Letter, Load, Outbox, MOST_BYTES_FOR_A_CHILD, MOST_WRITERS_FOR_A_CHILD,
+};
 use super::partial_tests::{begin, write};
 use super::*;
 use crate::test::{get_channel_name_arg, spawn_server};
@@ -159,6 +162,48 @@ fn a_child_has_no_more_waiting_than_the_bounds() {
         let error = post(Arc::default(), Arc::new(Mutex::new(load)), letter).unwrap_err();
         assert_eq!(error.code(), ERROR_NOT_ENOUGH_QUOTA.to_hresult());
     }
+}
+
+/// A child shares the sending end that it hands over, and can set it to not wait.
+#[test]
+fn a_message_written_only_in_part_is_an_error_and_the_queue_goes_on() {
+    let (sender, _receiver) = channel().unwrap();
+    let mode = PIPE_NOWAIT;
+    unsafe { SetNamedPipeHandleState(sender.handle.as_raw(), Some(&mode), None, None) }.unwrap();
+    let message = vec![0; 32 * 1024];
+
+    // Nothing reads, so the pipe is soon full.
+    let error = (0..4)
+        .find_map(|_| sender.send(&message, vec![], vec![]).err())
+        .expect("a send to a full pipe");
+    assert_eq!(error.code(), ERROR_WRITE_FAULT.to_hresult());
+
+    // The same from the thread that writes a queue, which goes on.
+    let outbox = Arc::<Outbox>::default();
+    let load = Arc::<Mutex<Load>>::default();
+    for _ in 0..2 {
+        let (reply, result) = mpsc::channel();
+        let letter = Letter {
+            through: sender.clone(),
+            message: message.clone(),
+            large: None,
+            tickets: vec![],
+            reply: Some(reply),
+        };
+        post(Arc::clone(&outbox), Arc::clone(&load), letter).unwrap();
+        let error = result
+            .recv_timeout(SOON)
+            .expect("the writer answers")
+            .unwrap_err();
+        assert_eq!(error.code(), ERROR_WRITE_FAULT.to_hresult());
+    }
+    let started = Instant::now();
+    while !outbox.is_idle() {
+        assert!(started.elapsed() < SOON, "the queue stays taken");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let load = load.lock().unwrap();
+    assert_eq!((load.writers, load.bytes), (0, 0));
 }
 
 /// The part of a child that stops in the middle of a small and of a large message.

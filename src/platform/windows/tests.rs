@@ -972,7 +972,7 @@ fn a_message_that_comes_as_its_read_is_given_up_is_not_lost() {
 
 thread_local! {
     /// What happens after the next wait for a read on this thread, before its result is used.
-    static AFTER_READ_WAIT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    pub(super) static AFTER_READ_WAIT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 /// Called where a read has been waited for. The result of the wait is in the thread's last

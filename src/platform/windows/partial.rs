@@ -62,11 +62,11 @@ pub(super) struct Large {
 }
 
 impl Large {
-    /// The whole message, for a receiver that is read by itself. `NoData` if `blocking_mode`
-    /// does not wait for the rest; what has arrived is kept for the next call.
+    /// The whole message, for a receiver that is read by itself. `NoData` if `patience` ends
+    /// before the message does; what has arrived is kept for the next call.
     pub(super) fn arrive(
         &mut self,
-        blocking_mode: BlockingMode,
+        patience: &mut Patience,
     ) -> Result<IpcMessage, WinIpcError> {
         // Before anything is allocated for it.
         if self.size > MAX_MESSAGE_LEN as u64 {
@@ -74,7 +74,7 @@ impl Large {
         }
         let data = self
             .pipe
-            .read_raw_sized(self.size as usize, blocking_mode)?;
+            .read_raw_sized(self.size as usize, patience)?;
         let handles = self.tickets.redeem()?;
         assemble(handles, data)
     }

@@ -48,7 +48,7 @@ use windows::{
             ERROR_BROKEN_PIPE, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE,
             ERROR_IO_PENDING, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_NO_DATA,
             ERROR_NO_SYSTEM_RESOURCES, ERROR_OUTOFMEMORY, ERROR_PIPE_CONNECTED,
-            ERROR_TOO_MANY_OPEN_FILES, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+            ERROR_TOO_MANY_OPEN_FILES, ERROR_WRITE_FAULT, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
             CreateFileA, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
@@ -153,6 +153,9 @@ mod discard_tests;
 
 #[cfg(test)]
 mod channel_ends_tests;
+
+#[cfg(test)]
+mod bounded_receive_tests;
 
 /// When we create the pipe, how big of a write buffer do we specify?
 ///
@@ -1177,12 +1180,13 @@ impl MessageReader {
     /// Here the buffer size is known in advance,
     /// and the transfer doesn't have our typical message framing.
     ///
-    /// With a `blocking_mode` that does not wait for ever, it can return `NoData`; the next
-    /// call then goes on where this one stopped.
+    /// Where `patience` does not wait for ever, it can return `NoData`; the next call then goes
+    /// on where this one stopped. A read of nothing is an error: a sender of this library
+    /// writes none, and one that writes them without end would never end the message.
     fn read_raw_sized(
         &mut self,
         size: usize,
-        blocking_mode: BlockingMode,
+        patience: &mut Patience,
     ) -> Result<Vec<u8>, WinIpcError> {
         // With a read in flight the buffer is with the kernel, and looks empty.
         while self.r#async.is_some() || self.read_buf.len() < size {
@@ -1199,6 +1203,12 @@ impl MessageReader {
                     .into());
                 }
             }
+            let mode = patience.next_read()?;
+            // What had arrived before the read that is concluded here.
+            let had = match &self.r#async {
+                Some(in_flight) => unsafe { in_flight.alias() }.buf.len(),
+                None => self.read_buf.len(),
+            };
             // Because our handle is asynchronous, we have to do a two-part read --
             // first issue the operation, then wait for its completion.
             match self.start_read() {
@@ -1212,13 +1222,20 @@ impl MessageReader {
                 Err(err) => return Err(err),
                 Ok(()) => {},
             };
-            match self.fetch_async_result(blocking_mode) {
+            match self.fetch_async_result(mode) {
                 Err(WinIpcError::ChannelClosed) => {
                     return Err(WinError::new(ERROR_BROKEN_PIPE.to_hresult(), "ReadFile").into());
                 },
                 Err(err) => return Err(err),
                 Ok(()) => {},
             };
+            if self.read_buf.len() == had {
+                return Err(WinError::new(
+                    ERROR_BROKEN_PIPE.to_hresult(),
+                    "a write of nothing in the data of a message",
+                )
+                .into());
+            }
         }
 
         let mut data = std::mem::take(&mut self.read_buf);
@@ -1242,7 +1259,9 @@ enum AtomicMode {
 
 /// Write data to a handle.
 ///
-/// In `Atomic` mode, this panics if the data can't be written in a single system call.
+/// In `Atomic` mode, it is an error if a single system call does not write all of the data. A
+/// pipe that another process shares can be set by it to not wait (`PIPE_NOWAIT`), and a write to
+/// it then writes less than asked when the pipe is full.
 fn write_buf(handle: &WinHandle, bytes: &[u8], atomic: AtomicMode) -> Result<(), WinError> {
     let total = bytes.len();
     if total == 0 {
@@ -1287,7 +1306,10 @@ fn write_buf(handle: &WinHandle, bytes: &[u8], atomic: AtomicMode) -> Result<(),
         match atomic {
             AtomicMode::Atomic => {
                 if written != total {
-                    panic!("Windows IPC write_buf expected to write full buffer, but only wrote partial (wrote {} out of {} bytes)", written, total);
+                    return Err(WinError::new(
+                        ERROR_WRITE_FAULT.to_hresult(),
+                        "a message was written only in part",
+                    ));
                 }
             },
             AtomicMode::Nonatomic => {
@@ -1311,6 +1333,53 @@ enum BlockingMode {
     Blocking,
     Nonblocking,
     Timeout(Duration),
+}
+
+/// How long one receive goes on reading (topic `channel-ends`). A sender can write in pieces of
+/// any size without end, so a receive that must not wait is bounded here: `try_recv` by the
+/// number of reads, `try_recv_timeout` by its deadline.
+struct Patience {
+    mode: BlockingMode,
+    /// One time limit for the whole message, however many reads it takes.
+    deadline: Option<Instant>,
+    reads: usize,
+}
+
+impl Patience {
+    fn new(mode: BlockingMode) -> Patience {
+        let deadline = match mode {
+            BlockingMode::Timeout(duration) => Instant::now().checked_add(duration),
+            _ => None,
+        };
+        Patience {
+            mode,
+            deadline,
+            reads: 0,
+        }
+    }
+
+    /// How to wait for one more read, or `NoData` if there is to be none. What has arrived
+    /// stays in the reader.
+    fn next_read(&mut self) -> Result<BlockingMode, WinIpcError> {
+        let now = Instant::now();
+        let spent = match self.mode {
+            BlockingMode::Blocking => false,
+            BlockingMode::Nonblocking => self.reads >= MOST_READS_IN_A_PASS,
+            // One read also with no time at all, to take what is there.
+            BlockingMode::Timeout(_) => self.reads > 0 && self.deadline.is_some_and(|end| now >= end),
+        };
+        if spent {
+            return Err(WinIpcError::NoData);
+        }
+        self.reads += 1;
+        Ok(match self.deadline {
+            // Rounded up to a whole millisecond, which is what Windows counts.
+            Some(end) => BlockingMode::Timeout(
+                end.saturating_duration_since(now) + Duration::from_nanos(999_999),
+            ),
+            None => self.mode,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -1377,24 +1446,13 @@ impl OsIpcReceiver {
             reader.entry_id.is_none(),
             "receive_message is only valid before this OsIpcReceiver was added to a Set"
         );
-        // One time limit for the whole message, however many reads it takes.
-        let deadline = match blocking_mode {
-            BlockingMode::Timeout(duration) => Instant::now().checked_add(duration),
-            _ => None,
-        };
+        let mut patience = Patience::new(blocking_mode);
         // This function loops, because we may need to read multiple sets of bytes from the
         // pipe to receive a complete message. A sender can stop in the middle of one, so
         // only `recv` waits for the rest; what has arrived stays in the reader.
         loop {
-            let mode = match deadline {
-                // Rounded up to a whole millisecond, which is what Windows counts.
-                Some(end) => BlockingMode::Timeout(
-                    end.saturating_duration_since(Instant::now()) + Duration::from_nanos(999_999),
-                ),
-                None => blocking_mode,
-            };
             if let Some(mut large) = reader.large.take() {
-                return match large.arrive(mode) {
+                return match large.arrive(&mut patience) {
                     Err(WinIpcError::NoData) => {
                         reader.large = Some(large);
                         Err(WinIpcError::NoData)
@@ -1419,6 +1477,7 @@ impl OsIpcReceiver {
             }
 
             // Then, issue a read if we don't have one already in flight.
+            let mode = patience.next_read()?;
             reader.start_read()?;
 
             // Attempt to complete the read.
@@ -1508,7 +1567,7 @@ impl OsIpcReceiver {
     fn recv_raw(self, size: usize) -> Result<Vec<u8>, WinIpcError> {
         self.reader
             .into_inner()
-            .read_raw_sized(size, BlockingMode::Blocking)
+            .read_raw_sized(size, &mut Patience::new(BlockingMode::Blocking))
     }
 }
 
