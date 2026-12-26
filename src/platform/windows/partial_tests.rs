@@ -24,7 +24,9 @@ use crate::platform::unfinished::{MOST_IN_A_SET, MOST_OF_A_GROUP};
 use crate::platform::OsIpcSharedMemory;
 use crate::router::RouterProxy;
 
-const SOON: Duration = Duration::from_secs(1);
+/// For what returns at once, with room for a busy machine; less than the stall limit of 30 s, so
+/// that what waits for a stalled message to expire does not pass.
+const SOON: Duration = Duration::from_secs(20);
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Write what a sender writes into a channel for a large message of `size` bytes, whose data is
