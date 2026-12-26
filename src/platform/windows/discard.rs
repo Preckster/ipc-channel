@@ -14,10 +14,10 @@
 //! but only until the first byte of a message has arrived: from there on it waits for the rest,
 //! for as long as the sender likes.
 //!
-//! On a synchronous handle `ReadFile` waits also with an `OVERLAPPED`, and a child can name one
-//! as a receiving end. So only a handle known to be an overlapped pipe is read.
+//! On a synchronous handle `ReadFile` waits also with an `OVERLAPPED`. The first process takes
+//! no such handle from a child (see `broker`), and only a handle known to be an overlapped pipe
+//! is read.
 
-use super::close::close_elsewhere;
 use super::{MessageReader, OsIpcReceiver};
 
 impl OsIpcReceiver {
@@ -26,8 +26,8 @@ impl OsIpcReceiver {
     ///
     /// A receiving end is read only if it is known to be an overlapped pipe: one that this
     /// process made or asked the first process for, or one that a message brought to the first
-    /// process. Any other is closed unread, on a thread of its own, and the handles of its
-    /// messages stay until the sending child ends.
+    /// process. Any other is closed unread, and the handles of its messages stay until the
+    /// sending child ends.
     ///
     /// Of a large message the data is not read: its pipe is closed, so that its `send` fails.
     /// Of a message that has arrived only in part, and of one that is sent while this runs,
@@ -43,7 +43,7 @@ impl MessageReader {
         // A `try_recv` that found nothing left a read in flight.
         self.cancel_io();
         if !self.handle.overlapped {
-            close_elsewhere(self.handle.take().take_raw());
+            drop(self.handle.take());
             return;
         }
         loop {

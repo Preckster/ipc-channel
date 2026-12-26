@@ -722,8 +722,15 @@ fn a_write_of_nothing_ends_the_message() {
     let (a, a_id) = member(&mut set, 0);
     let rest = begin(&a, 6);
     assert!(all_within(&mut set, Duration::from_millis(50)).is_empty());
+    // A write of no bytes: `write_buf` writes none at all for an empty slice.
     let mut written = 0;
-    unsafe { WriteFile(rest.handle.as_raw(), Some(&[]), Some(&mut written), None) }.unwrap();
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let pipe = rest.handle.as_raw();
+    let started = unsafe { WriteFile(pipe, Some(&[]), None, Some(&mut overlapped)) };
+    if started.is_err_and(|error| error.code() != ERROR_IO_PENDING.to_hresult()) {
+        panic!("the write was not started");
+    }
+    unsafe { GetOverlappedResult(pipe, &overlapped, &mut written, true) }.unwrap();
     assert_eq!(take(&mut set, 1), [unreadable(a_id)]);
 }
 

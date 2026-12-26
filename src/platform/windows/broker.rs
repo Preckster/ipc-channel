@@ -91,17 +91,17 @@ use windows::Win32::Foundation::{
     DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BAD_LENGTH,
     ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_IO_INCOMPLETE,
     ERROR_IO_PENDING, ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WIN32_ERROR,
+    STATUS_OBJECT_TYPE_MISMATCH, WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileA, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    CreateFileA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, FILE_TYPE_PIPE, GetFileType,
     OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows::Win32::System::IO::{GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    CreateNamedPipeA, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE,
+    CreateNamedPipeA, DisconnectNamedPipe, GetNamedPipeInfo, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_SERVER_END, PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE,
 };
 use windows::Win32::System::Threading::{
     CreateEventA, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE, PROCESS_SYNCHRONIZE,
@@ -456,11 +456,18 @@ fn is_plausible_handle(number: u64) -> bool {
     number != 0 && number <= i32::MAX as u64
 }
 
-/// Whether `handle` is a pipe on which `ReadFile` with an `OVERLAPPED` returns at once.
+/// Look at what a child has handed over, before the first process uses or keeps it. A file
+/// object must be an end of a channel as this library makes them: a pipe of bytes, opened for
+/// overlapped reads and writes, the server's end if the child calls it a receiving end and the
+/// client's end if not. Another kind of object (shared memory) is taken as it is, but not as a
+/// receiving end.
+///
+/// Returns whether it is an end of a channel, or an error if the handle is refused.
 ///
 /// On a synchronous file object this waits for a read or write that is under way on it, so it
-/// is only asked about what a child calls a receiving end, on the thread that serves that child.
-fn is_overlapped_pipe(handle: &WinHandle) -> bool {
+/// is only called on the thread that serves the child.
+fn take_in(handle: &WinHandle, receiving: bool) -> Result<bool, WinError> {
+    let refused = || error(ERROR_INVALID_HANDLE, "not an end of a channel of this library");
     let mut status = IO_STATUS_BLOCK::default();
     let mut mode = 0u32;
     let asked = unsafe {
@@ -472,10 +479,21 @@ fn is_overlapped_pipe(handle: &WinHandle) -> bool {
             FILE_MODE_INFORMATION,
         )
     };
-    // The kind is asked last: on a synchronous object that question waits too.
-    asked.is_ok() &&
-        mode & SYNCHRONOUS_MODES == 0 &&
-        unsafe { GetFileType(handle.as_raw()) } == FILE_TYPE_PIPE
+    if asked == STATUS_OBJECT_TYPE_MISMATCH && !receiving {
+        return Ok(false);
+    }
+    // The pipe is asked last: on a synchronous object that question waits too.
+    if asked.is_err() || mode & SYNCHRONOUS_MODES != 0 {
+        return Err(refused());
+    }
+    let mut flags = NAMED_PIPE_MODE(0);
+    unsafe { GetNamedPipeInfo(handle.as_raw(), Some(&mut flags), None, None, None) }
+        .map_err(|_| refused())?;
+    let server = flags.0 & PIPE_SERVER_END.0 != 0;
+    if flags.0 & PIPE_TYPE_MESSAGE.0 != 0 || server != receiving {
+        return Err(refused());
+    }
+    Ok(true)
 }
 
 /// Hand over the handles of a message that is about to be sent, and get one ticket for each, in
@@ -808,7 +826,7 @@ impl ChildLink {
                 FILE_SHARE_MODE(0),
                 None,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_FLAG_OVERLAPPED,
                 None,
             )
         }?;
@@ -1033,11 +1051,10 @@ fn deposit_for_child(
             )
         }?;
         let mut copy = WinHandle::new(copy);
-        // Set at once: from here on a `?` drops it.
-        copy.close_can_wait = true;
         copy.end = Some(given_by_the_child.clone());
-        // Here, on the child's own thread and without the lock on the table.
-        copy.overlapped = receiving && is_overlapped_pipe(&copy);
+        // Here, on the child's own thread and without the lock on the table: what is refused
+        // is also closed here, and a wait in either holds up only this child.
+        copy.overlapped = take_in(&copy, receiving)?;
         handles.push(copy);
     }
     let deposited = handles

@@ -51,7 +51,7 @@ use windows::{
             ERROR_TOO_MANY_OPEN_FILES, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
-            CreateFileA, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
+            CreateFileA, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED,
             FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, OPEN_EXISTING,
             PIPE_ACCESS_DUPLEX,
         },
@@ -76,7 +76,6 @@ use windows::{
 
 mod aliased_cell;
 
-mod close;
 
 pub mod broker;
 
@@ -202,7 +201,7 @@ unsafe fn create_duplex(pipe_name: &CString) -> Result<HANDLE, WinError> {
         FILE_SHARE_MODE(0),
         None, // lpSecurityAttributes
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_FLAG_OVERLAPPED,
         None,
     )
     .or_else(|_| {
@@ -428,7 +427,6 @@ fn dup_handle(handle: &WinHandle) -> Result<WinHandle, WinError> {
     let mut copy = dup_handle_to_process(handle, &WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()))?;
     copy.end = handle.end.clone();
     copy.overlapped = handle.overlapped;
-    copy.close_can_wait = handle.close_can_wait;
     Ok(copy)
 }
 
@@ -445,11 +443,6 @@ fn move_handle_to_process(
     mut handle: WinHandle,
     other_process: &WinHandle,
 ) -> Result<WinHandle, WinError> {
-    // `DUPLICATE_CLOSE_SOURCE` closes on this thread, and also when nothing could be copied.
-    if handle.is_closed_elsewhere() {
-        // Dropping `handle` closes it.
-        return dup_handle_to_process(&handle, other_process);
-    }
     let result = dup_handle_to_process_with_flags(
         &handle,
         other_process,
@@ -470,9 +463,6 @@ struct WinHandle {
     /// Known to be a pipe opened for overlapped reads, on which `ReadFile` returns at once
     /// (topic `discard`). `false` also where that is not known.
     overlapped: bool,
-    /// Deposited by a child, or in a first process a sending end, or a copy of either
-    /// (see `close`).
-    close_can_wait: bool,
 }
 
 unsafe impl Send for WinHandle {}
@@ -484,7 +474,6 @@ impl Default for WinHandle {
             handle: INVALID_HANDLE_VALUE,
             end: None,
             overlapped: false,
-            close_can_wait: false,
         }
     }
 }
@@ -495,13 +484,21 @@ impl PartialEq for WinHandle {
     }
 }
 
+impl Drop for WinHandle {
+    fn drop(&mut self) {
+        if self.is_valid() {
+            let result = unsafe { CloseHandle(self.take_raw()) };
+            assert!(result.is_ok() || thread::panicking());
+        }
+    }
+}
+
 impl WinHandle {
     fn new(handle: HANDLE) -> WinHandle {
         WinHandle {
             handle,
             end: None,
             overlapped: false,
-            close_can_wait: false,
         }
     }
 
@@ -510,7 +507,6 @@ impl WinHandle {
             handle: INVALID_HANDLE_VALUE,
             end: None,
             overlapped: false,
-            close_can_wait: false,
         }
     }
 
@@ -1265,11 +1261,40 @@ fn write_buf(handle: &WinHandle, bytes: &[u8], atomic: AtomicMode) -> Result<(),
         return Ok(());
     }
 
+    // The handle is opened for overlapped writes, so that a read that another process has under
+    // way on the same file object does not hold the write up. A write of this library still
+    // returns when Windows has taken the bytes.
+    let event = WinHandle::new(unsafe { CreateEventA(None, true, false, None) }?);
     let mut written = 0;
     while written < total {
         let mut sz: u32 = 0;
         let bytes_to_write = &bytes[written..];
-        unsafe { WriteFile(handle.as_raw(), Some(bytes_to_write), Some(&mut sz), None)? }
+        // SAFETY: an `OVERLAPPED` of zeros is a valid one. It and `bytes` are not left before
+        // `GetOverlappedResult` has said that the write is over.
+        let mut overlapped: Box<OVERLAPPED> = Box::new(unsafe { mem::zeroed() });
+        // The low bit: nothing is queued to a completion port that another process has put
+        // the handle on (topic `read-no-packet`).
+        overlapped.hEvent = HANDLE((event.as_raw().0 as usize | 1) as *mut _);
+        match unsafe {
+            WriteFile(
+                handle.as_raw(),
+                Some(bytes_to_write),
+                None,
+                Some(&mut *overlapped),
+            )
+        } {
+            Err(error) if error.code() != ERROR_IO_PENDING.to_hresult() => return Err(error),
+            _ => {},
+        }
+        loop {
+            match unsafe { GetOverlappedResult(handle.as_raw(), &*overlapped, &mut sz, true) } {
+                // Not over yet, although this asked to wait: ask again rather than leave.
+                Err(error) if error.code() == ERROR_IO_INCOMPLETE.to_hresult() => {
+                    thread::sleep(Duration::from_millis(1))
+                },
+                result => break result?,
+            }
+        }
         written += sz as usize;
         match atomic {
             AtomicMode::Atomic => {
@@ -1493,11 +1518,7 @@ impl OsIpcSender {
         MAX_FRAGMENT_SIZE
     }
 
-    fn from_handle(mut handle: WinHandle) -> OsIpcSender {
-        // A sending end is synchronous (see `close`).
-        if !broker::is_child() {
-            handle.close_can_wait = true;
-        }
+    fn from_handle(handle: WinHandle) -> OsIpcSender {
         OsIpcSender { handle }
     }
 
