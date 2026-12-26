@@ -27,7 +27,7 @@ const SOON: Duration = Duration::from_secs(20);
 /// The data of each message here: more bytes than a receive may read in pieces of one.
 const MESSAGE: usize = 4000;
 
-/// A write of no bytes, which `write_buf` does not make.
+/// A write of no bytes, which `write_buf` does not make. It ends no read of a pipe of bytes.
 fn write_nothing(to: &OsIpcSender) {
     let mut written = 0;
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -119,17 +119,4 @@ fn a_receive_returns_from_writes_of_nothing_without_a_pause() {
     stop.store(true, Ordering::SeqCst);
     writer.join().unwrap();
     assert!(started.elapsed() < SOON);
-}
-
-#[test]
-fn a_write_of_nothing_ends_a_large_message() {
-    let (sender, receiver, rest) = begun(true);
-    // Leaves a read of the data under way, which the write of nothing ends.
-    assert!(matches!(receiver.try_recv(), Err(WinIpcError::NoData)));
-    write_nothing(&rest);
-    let message = receiver.try_recv().expect("the message is at its end");
-    assert!(message.data.is_empty());
-    // The channel goes on.
-    sender.send(b"next", vec![], vec![]).unwrap();
-    assert_eq!(receiver.recv().unwrap().data, b"next");
 }

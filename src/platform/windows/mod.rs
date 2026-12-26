@@ -1182,8 +1182,7 @@ impl MessageReader {
     /// and the transfer doesn't have our typical message framing.
     ///
     /// Where `patience` does not wait for ever, it can return `NoData`; the next call then goes
-    /// on where this one stopped. A read of nothing is an error: a sender of this library
-    /// writes none, and one that writes them without end would never end the message.
+    /// on where this one stopped.
     fn read_raw_sized(
         &mut self,
         size: usize,
@@ -1205,11 +1204,6 @@ impl MessageReader {
                 }
             }
             let mode = patience.next_read()?;
-            // What had arrived before the read that is concluded here.
-            let had = match &self.r#async {
-                Some(in_flight) => unsafe { in_flight.alias() }.buf.len(),
-                None => self.read_buf.len(),
-            };
             // Because our handle is asynchronous, we have to do a two-part read --
             // first issue the operation, then wait for its completion.
             match self.start_read() {
@@ -1230,13 +1224,6 @@ impl MessageReader {
                 Err(err) => return Err(err),
                 Ok(()) => {},
             };
-            if self.read_buf.len() == had {
-                return Err(WinError::new(
-                    ERROR_BROKEN_PIPE.to_hresult(),
-                    "a write of nothing in the data of a message",
-                )
-                .into());
-            }
         }
 
         let mut data = std::mem::take(&mut self.read_buf);
