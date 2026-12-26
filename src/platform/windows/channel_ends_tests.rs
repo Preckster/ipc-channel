@@ -60,12 +60,17 @@ fn reads_when_told(name: String) -> ! {
     let to_parent = OsIpcSender::connect(name).unwrap();
     let (data, hears) = channel().unwrap();
     let (go, told) = channel().unwrap();
+    let data_again = data.clone();
     to_parent
         .send(
             b"ready",
             vec![OsIpcChannel::Sender(data), OsIpcChannel::Sender(go)],
             vec![],
         )
+        .unwrap();
+    // The same channel once more, in a message of its own.
+    to_parent
+        .send(b"again", vec![OsIpcChannel::Sender(data_again)], vec![])
         .unwrap();
     let count: usize = told.recv().unwrap().data.len();
     for i in 0..count {
@@ -89,11 +94,23 @@ fn cross_process_a_child_that_does_not_read_holds_no_send_up() {
     let (_other, from_other, mut other_ends) = start(TEST, "quiet");
     let data = quiet_ends[0].to_sender();
     let go = quiet_ends[1].to_sender();
+    let again = from_quiet.try_recv_timeout(SOON).expect("no message");
+    let mut again = again.os_ipc_channels;
+    let data_again = again[0].to_sender();
+
+    // One queue for each channel, however its ends arrived.
+    let queue = |sender: &OsIpcSender| {
+        let end = sender.handle.end.as_ref().unwrap();
+        end.write_later(&sender.handle).unwrap().0
+    };
+    assert!(Arc::ptr_eq(&queue(&data), &queue(&data_again)));
+    assert!(!Arc::ptr_eq(&queue(&data), &queue(&go)));
 
     let (done, sent) = mpsc::channel();
     thread::spawn(move || {
         for i in 0..MESSAGES {
-            say(&data, &vec![i as u8; SMALL]);
+            let through = if i % 2 == 0 { &data } else { &data_again };
+            say(through, &vec![i as u8; SMALL]);
         }
         say(&data, &vec![7; LARGE]);
         // The same thread goes on to serve another child.

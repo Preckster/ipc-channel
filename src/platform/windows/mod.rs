@@ -1692,7 +1692,7 @@ impl OsIpcSender {
             .handle
             .end
             .as_ref()
-            .and_then(|end| end.write_later())
+            .and_then(|end| end.write_later(&self.handle))
             .filter(|(queue, _)| !(outbox::may_wait() && queue.is_idle()))
         {
             let (reply, result) = if outbox::may_wait() {

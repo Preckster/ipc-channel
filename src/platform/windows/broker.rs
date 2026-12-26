@@ -80,7 +80,7 @@ use std::os::windows::io::{
     AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use std::{io, mem};
@@ -95,7 +95,8 @@ use windows::Win32::Foundation::{
     STATUS_OBJECT_TYPE_MISMATCH, WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileA, GetFileType, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    CreateFileA, FileNameInfo, GetFileInformationByHandleEx, GetFileType, ReadFile, WriteFile,
+    FILE_FLAG_FIRST_PIPE_INSTANCE,
     FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, FILE_TYPE_PIPE,
     OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
@@ -206,6 +207,56 @@ struct Account {
     closed: AtomicBool,
     /// What waits to be written for the child (see `outbox`).
     load: Arc<Mutex<Load>>,
+    /// The queues of the channels that the child reads, by the name of the pipe: each sending
+    /// end that came apart, in a message of its own, is a handle and an `End` of its own.
+    outboxes: Mutex<HashMap<Vec<u16>, Weak<Outbox>>>,
+}
+
+impl Account {
+    fn outbox_of(&self, channel: &WinHandle) -> Arc<Outbox> {
+        let Some(name) = name_of(channel) else {
+            return Arc::default();
+        };
+        let mut outboxes = self
+            .outboxes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(outbox) = outboxes.get(&name).and_then(Weak::upgrade) {
+            return outbox;
+        }
+        // Now and then: what nothing uses any more goes.
+        if outboxes.len().is_power_of_two() {
+            outboxes.retain(|_, outbox| outbox.strong_count() != 0);
+        }
+        let outbox = Arc::default();
+        outboxes.insert(name, Arc::downgrade(&outbox));
+        outbox
+    }
+}
+
+/// The name of the pipe that `handle` is an end of. Both ends have the same one. Only asked
+/// about an end of a channel, which is opened for overlapped use: the question does not wait.
+fn name_of(handle: &WinHandle) -> Option<Vec<u16>> {
+    // A `FILE_NAME_INFO`: the length of the name in bytes, then the name.
+    let mut info = [0u32; 140];
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw(),
+            FileNameInfo,
+            info.as_mut_ptr().cast(),
+            mem::size_of_val(&info) as u32,
+        )
+    }
+    .ok()?;
+    let units = info[0] as usize / 2;
+    let name = info[1..].iter().flat_map(|&pair| {
+        let bytes = pair.to_ne_bytes();
+        [
+            u16::from_ne_bytes([bytes[0], bytes[1]]),
+            u16::from_ne_bytes([bytes[2], bytes[3]]),
+        ]
+    });
+    Some(name.take(units).collect())
 }
 
 #[derive(Debug, Default)]
@@ -318,16 +369,21 @@ pub(super) struct End {
     reader: Arc<OnceLock<Arc<Account>>>,
     /// Whether this is the receiving end, which takes the messages with it when it moves.
     receiving: bool,
-    /// The queue of what the first process sends through this end and its copies.
-    outbox: Arc<Outbox>,
+    /// The queue of what the first process sends through this end and its copies, found at
+    /// the first such send. It is one for the channel (see `Account::outboxes`).
+    outbox: Arc<OnceLock<Arc<Outbox>>>,
 }
 
 impl End {
     /// Where `send` puts a message instead of writing it: in a first process, if a child
     /// reads the channel.
-    pub(super) fn write_later(&self) -> Option<(Arc<Outbox>, Arc<Mutex<Load>>)> {
+    pub(super) fn write_later(
+        &self,
+        channel: &WinHandle,
+    ) -> Option<(Arc<Outbox>, Arc<Mutex<Load>>)> {
         let child = self.reader.get().filter(|_| !is_child())?;
-        Some((Arc::clone(&self.outbox), Arc::clone(&child.load)))
+        let outbox = self.outbox.get_or_init(|| child.outbox_of(channel));
+        Some((Arc::clone(outbox), Arc::clone(&child.load)))
     }
 
     fn given_by(child: &Arc<Account>) -> End {
@@ -1047,7 +1103,6 @@ fn deposit_for_child(
 ) -> Result<Vec<Ticket>, WinError> {
     // Before anything is copied, so that a refused deposit costs the first process nothing.
     let places = take_places(account, numbers.len())?;
-    let given_by_the_child = End::given_by(account);
     let mut handles = Vec::with_capacity(numbers.len());
     for &number in numbers {
         if number == NO_HANDLE {
@@ -1072,7 +1127,7 @@ fn deposit_for_child(
             )
         }?;
         let mut copy = WinHandle::new(copy);
-        copy.end = Some(given_by_the_child.clone());
+        copy.end = Some(End::given_by(account));
         // Here, on the child's own thread and without the lock on the table: what is refused
         // is also closed here, and a wait in either holds up only this child.
         copy.overlapped = take_in(&copy, receiving)?;

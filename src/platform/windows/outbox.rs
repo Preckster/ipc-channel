@@ -66,7 +66,8 @@ pub(super) struct Load {
     pub(super) bytes: usize,
 }
 
-/// The queue of one channel. The copies of a sending end share it, which keeps their order.
+/// The queue of one channel. All sending ends of it that this process has for one child share
+/// it, which keeps their order.
 #[derive(Debug, Default)]
 pub(super) struct Outbox {
     queue: Mutex<Queue>,
