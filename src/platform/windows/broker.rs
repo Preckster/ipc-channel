@@ -113,6 +113,7 @@ pub use super::large_send::{
     CHECK_EVERY as LARGE_SEND_CHECK_EVERY, TIMED_OUT as LARGE_SEND_TIMED_OUT, large_send_limit,
     set_large_send_limit,
 };
+pub use super::outbox::let_sends_of_this_thread_wait;
 use super::outbox::{Load, Outbox};
 use super::{
     CURRENT_PROCESS_HANDLE, OsIpcReceiver, OsIpcSender, WinHandle, dup_handle, large_send,

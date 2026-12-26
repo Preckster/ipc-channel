@@ -1693,7 +1693,20 @@ impl OsIpcSender {
         }
 
         // A child that does not read must not hold this thread up (see `outbox`).
-        if let Some((queue, load)) = self.handle.end.as_ref().and_then(|end| end.write_later()) {
+        // A thread that may wait writes by itself, further down, if nothing is queued.
+        if let Some((queue, load)) = self
+            .handle
+            .end
+            .as_ref()
+            .and_then(|end| end.write_later())
+            .filter(|(queue, _)| !(outbox::may_wait() && queue.is_idle()))
+        {
+            let (reply, result) = if outbox::may_wait() {
+                let (reply, result) = std::sync::mpsc::channel();
+                (Some(reply), Some(result))
+            } else {
+                (None, None)
+            };
             let large = big_data_sender.map(|sender| (sender, data.to_vec()));
             if large.is_none() {
                 full_message.extend_from_slice(data);
@@ -1706,8 +1719,13 @@ impl OsIpcSender {
                 message: full_message,
                 large,
                 tickets,
+                reply,
             };
-            return Ok(outbox::post(queue, load, letter)?);
+            outbox::post(queue, load, letter)?;
+            if let Some(result) = result {
+                result.recv().expect("the writer answers each message")?;
+            }
+            return Ok(());
         }
 
         if let Some(big_data_sender) = big_data_sender {

@@ -15,32 +15,29 @@
 //! with a number, and whose limit no other test sees. That process prints what it measured; it
 //! is started with `--nocapture`, so the lines are in the output of `cargo test`.
 
-use std::env;
 use std::ffi::c_void;
-use std::io;
-use std::mem;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{env, io, mem, thread};
 
-use windows::core::HRESULT;
 use windows::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, ERROR_TIMEOUT,
 };
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::core::HRESULT;
 
-use super::super::broker;
 use super::super::tests::send_stated_data;
 use super::super::{
-    channel, write_buf, AtomicMode, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver, OsIpcSender,
-    WinIpcError,
+    AtomicMode, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver, OsIpcSender, WinIpcError, broker,
+    channel, write_buf,
 };
-use super::{accept, big_data, PATIENCE};
+use super::{PATIENCE, accept, big_data};
 use crate::ipc::IpcMessage;
 use crate::platform::limits::MAX_MESSAGE_LEN;
 use crate::test::{get_channel_name_arg, spawn_server};
@@ -139,6 +136,8 @@ fn send_large_on_a_thread(sender: OsIpcSender) -> (mpsc::Receiver<Sent>, OsIpcRe
     let (reply_sender, reply_receiver) = channel().unwrap();
     let (outcome_sender, outcome) = mpsc::channel();
     thread::spawn(move || {
+        // As a thread that serves this child only: it waits, and hears of an error.
+        broker::let_sends_of_this_thread_wait();
         let started = Instant::now();
         let result = sender.send(
             &big_data(),

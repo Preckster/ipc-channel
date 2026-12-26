@@ -10,10 +10,13 @@
 //! Topic `channel-ends`. Each has a second child that is served meanwhile.
 
 use std::process::Child;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::ERROR_NOT_ENOUGH_QUOTA;
+
+use super::outbox::{Letter, Load, MOST_BYTES_FOR_A_CHILD, MOST_WRITERS_FOR_A_CHILD, post};
 use super::partial_tests::{begin, write};
 use super::*;
 use crate::test::{get_channel_name_arg, spawn_server};
@@ -90,14 +93,51 @@ fn cross_process_a_child_that_does_not_read_holds_no_send_up() {
         say(&data, &vec![7; LARGE]);
         // The same thread goes on to serve another child.
         say(&other_ends[1].to_sender(), b"");
+        done.send(data)
+    });
+    let data = sent.recv_timeout(SOON).expect("a send waits for the child");
+    eprintln!("step: all sent");
+    assert_eq!(from_other.recv().unwrap().data, b"all of it");
+    eprintln!("step: the other child is served");
+
+    // A thread that may wait does, behind what is queued.
+    let (done, last) = mpsc::channel();
+    thread::spawn(move || {
+        broker::let_sends_of_this_thread_wait();
+        say(&data, b"last");
         done.send(())
     });
-    sent.recv_timeout(SOON).expect("a send waits for the child");
-    assert_eq!(from_other.recv().unwrap().data, b"all of it");
+    assert!(last.recv_timeout(Duration::from_millis(500)).is_err());
 
     // And the first one gets everything, in order.
     say(&go, &[0; MESSAGES]);
+    eprintln!("step: told to read");
     assert_eq!(from_quiet.recv().unwrap().data, b"all of it");
+    last.recv_timeout(SOON).expect("the waiting send ends");
+}
+
+#[test]
+fn a_child_has_no_more_waiting_than_the_bounds() {
+    let (sender, _receiver) = channel().unwrap();
+    let too_many_bytes = Load {
+        writers: 0,
+        bytes: MOST_BYTES_FOR_A_CHILD,
+    };
+    let too_many_channels = Load {
+        writers: MOST_WRITERS_FOR_A_CHILD,
+        bytes: 0,
+    };
+    for load in [too_many_bytes, too_many_channels] {
+        let letter = Letter {
+            through: sender.clone(),
+            message: vec![0; 8],
+            large: None,
+            tickets: vec![],
+            reply: None,
+        };
+        let error = post(Arc::default(), Arc::new(Mutex::new(load)), letter).unwrap_err();
+        assert_eq!(error.code(), ERROR_NOT_ENOUGH_QUOTA.to_hresult());
+    }
 }
 
 /// The part of a child that stops in the middle of a small and of a large message.

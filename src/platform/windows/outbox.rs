@@ -12,19 +12,25 @@
 //! its children. So `send` puts such a message into the queue of its channel and returns; a
 //! thread that lives while the queue has something writes the messages, in order.
 //!
+//! A thread that serves one child only may wait for it, and may need to know that a message was
+//! not written: after [`let_sends_of_this_thread_wait`] its `send` returns when the message is
+//! written, or with the error of the write. It writes by itself while its channel has nothing
+//! queued, and otherwise waits for its turn in the queue.
+//!
 //! What a child has not taken is bounded for each child: [`MOST_WRITERS_FOR_A_CHILD`] channels
 //! with a message waiting, and [`MOST_BYTES_FOR_A_CHILD`] bytes. Beyond either, `send` returns
 //! `ERROR_NOT_ENOUGH_QUOTA`. When the child ends, the pipes break and the threads end.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 
-use windows::core::Error as WinError;
 use windows::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_ENOUGH_QUOTA};
+use windows::core::Error as WinError;
 
 use super::broker::Ticket;
-use super::{large_send, write_buf, AtomicMode, OsIpcSender};
+use super::{AtomicMode, OsIpcSender, large_send, write_buf};
 
 /// The most channels of one child that may have a message waiting at once.
 pub(super) const MOST_WRITERS_FOR_A_CHILD: usize = 256;
@@ -38,17 +44,39 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+thread_local! {
+    static MAY_WAIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// From now on a `send` of this thread waits until its message is written, and returns the
+/// error of the write. Only for a thread of a first process that serves one child, so that a
+/// child that does not read holds up nobody else.
+pub fn let_sends_of_this_thread_wait() {
+    MAY_WAIT.set(true);
+}
+
+pub(super) fn may_wait() -> bool {
+    MAY_WAIT.get()
+}
+
 /// What waits to be written for one child, over all its channels.
 #[derive(Debug, Default)]
 pub(super) struct Load {
-    writers: usize,
-    bytes: usize,
+    pub(super) writers: usize,
+    pub(super) bytes: usize,
 }
 
 /// The queue of one channel. The copies of a sending end share it, which keeps their order.
 #[derive(Debug, Default)]
 pub(super) struct Outbox {
     queue: Mutex<Queue>,
+}
+
+impl Outbox {
+    /// Whether nothing is queued and nothing is being written.
+    pub(super) fn is_idle(&self) -> bool {
+        !lock(&self.queue).writing
+    }
 }
 
 #[derive(Debug, Default)]
@@ -67,6 +95,8 @@ pub(super) struct Letter {
     /// The channel and the data of a large message.
     pub(super) large: Option<(OsIpcSender, Vec<u8>)>,
     pub(super) tickets: Vec<Ticket>,
+    /// Where a thread that waits hears what became of the write.
+    pub(super) reply: Option<mpsc::Sender<Result<(), WinError>>>,
 }
 
 impl Letter {
@@ -149,9 +179,13 @@ fn write_all(outbox: &Outbox, load: &Mutex<Load>) {
                 },
             }
         };
-        // A message that cannot be written is lost, and its handles are taken back. If the
-        // receiver is gone, the next `send` says so.
-        let _ = letter.write();
+        // A message that cannot be written is lost, and its handles are taken back. Unless a
+        // thread waits for it, nobody hears of it; if the receiver is gone, the next `send`
+        // says so.
+        let result = letter.write();
         lock(load).bytes -= letter.len();
+        if let Some(reply) = &letter.reply {
+            let _ = reply.send(result);
+        }
     }
 }

@@ -10,19 +10,19 @@
 //! a set or a router. The sender here writes the message itself. Topic `unfinished-message`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use windows::Win32::Storage::FileSystem::WriteFile;
+use windows::Win32::System::Pipes::{PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE};
 
 use super::broker::testing::is_in_table;
 use super::broker::{Ticket, Transfer};
 use super::*;
 use crate::ipc::{self, IpcReceiver};
-use crate::platform::unfinished::{MOST_IN_A_SET, MOST_OF_A_GROUP};
 use crate::platform::OsIpcSharedMemory;
+use crate::platform::unfinished::{MOST_IN_A_SET, MOST_OF_A_GROUP};
 use crate::router::RouterProxy;
-use windows::Win32::System::Pipes::{PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE};
 
 const SOON: Duration = Duration::from_secs(1);
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -39,7 +39,7 @@ pub(super) fn announce(
         .iter()
         .map(|region| Transfer::Copy(&region.handle, region.length as u64))
         .collect();
-    transfers.push(Transfer::Move(pipe));
+    transfers.push(Transfer::Receiver(pipe));
     let tickets = broker::deposit(transfers, sender.handle.end.as_ref()).unwrap();
     let (pipe_ticket, region_tickets) = tickets.split_last().unwrap();
     let oob = OutOfBandMessage {
