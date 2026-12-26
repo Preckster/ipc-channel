@@ -243,3 +243,15 @@ fn cross_process_a_child_that_stops_in_a_message_holds_no_receive_up() {
     let (id, message) = set.select().unwrap().pop().unwrap().unwrap();
     assert_eq!((id, &message.data[..]), (member, &b"abcdef"[..]));
 }
+
+#[test]
+fn a_receiver_with_a_large_message_under_way_is_not_sent_on() {
+    let (sender, receiver) = channel().unwrap();
+    let rest = begin(&sender, 6);
+    assert!(write(&rest, b"abc"));
+    assert!(matches!(receiver.try_recv(), Err(WinIpcError::NoData)));
+    let (carrier, _carried) = channel().unwrap();
+    assert!(carrier
+        .send(b"", vec![OsIpcChannel::Receiver(receiver)], vec![])
+        .is_err());
+}
