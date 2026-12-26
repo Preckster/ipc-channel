@@ -9,6 +9,7 @@
 //! Tests of `OsIpcReceiver::discard`. Topic `discard`.
 
 use std::os::windows::io::BorrowedHandle;
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -395,6 +396,19 @@ fn a_move_to_another_process_does_not_wait_to_close_the_source() {
 /// A close that waits holds up no other.
 #[test]
 fn a_handle_is_closed_while_another_one_waits() {
+    // In a process of its own: what other tests close would reach the same threads.
+    if std::env::var_os("IPC_TEST_ALONE").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::windows::discard_tests::a_handle_is_closed_while_another_one_waits",
+            ])
+            .env("IPC_TEST_ALONE", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let mut client = child();
     let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
     let waits = taken_out(&tickets);
