@@ -23,14 +23,14 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread;
 
-use windows::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_ENOUGH_QUOTA};
 use windows::core::Error as WinError;
+use windows::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_ENOUGH_QUOTA};
 
 use super::broker::Ticket;
-use super::{AtomicMode, OsIpcSender, large_send, write_buf};
+use super::{large_send, write_buf, AtomicMode, OsIpcSender};
 
 /// The most channels of one child that may have a message waiting at once.
 pub(super) const MOST_WRITERS_FOR_A_CHILD: usize = 256;

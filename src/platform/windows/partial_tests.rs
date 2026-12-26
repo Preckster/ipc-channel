@@ -10,7 +10,7 @@
 //! a set or a router. The sender here writes the message itself. Topic `unfinished-message`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use windows::Win32::Storage::FileSystem::WriteFile;
@@ -20,8 +20,8 @@ use super::broker::testing::is_in_table;
 use super::broker::{Ticket, Transfer};
 use super::*;
 use crate::ipc::{self, IpcReceiver};
-use crate::platform::OsIpcSharedMemory;
 use crate::platform::unfinished::{MOST_IN_A_SET, MOST_OF_A_GROUP};
+use crate::platform::OsIpcSharedMemory;
 use crate::router::RouterProxy;
 
 const SOON: Duration = Duration::from_secs(1);

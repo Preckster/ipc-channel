@@ -13,16 +13,16 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use windows::core::PCSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileA, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+    CreateFileA, ReadFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{CreateNamedPipeA, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE};
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess};
-use windows::core::PCSTR;
 
-use super::broker::testing::{AS_A_RECEIVING_END, Client, duplicate_child_end, is_in_table};
+use super::broker::testing::{duplicate_child_end, is_in_table, Client, AS_A_RECEIVING_END};
 use super::broker::{ChildLink, Ticket, Transfer};
 use super::*;
 use crate::platform::OsIpcSharedMemory;

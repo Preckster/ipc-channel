@@ -51,9 +51,8 @@ use windows::{
             ERROR_TOO_MANY_OPEN_FILES, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
-            CreateFileA, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED,
-            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, OPEN_EXISTING,
-            PIPE_ACCESS_DUPLEX,
+            CreateFileA, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+            FILE_GENERIC_WRITE, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
         },
         System::{
             Memory::{
@@ -1707,8 +1706,8 @@ impl OsIpcSender {
                 full_message.extend_from_slice(data);
             }
             full_message.extend_from_slice(&oob_data);
-            let through = dup_handle(&self.handle)
-                .map_err(|error| large_send::take_back(&tickets, error))?;
+            let through =
+                dup_handle(&self.handle).map_err(|error| large_send::take_back(&tickets, error))?;
             let letter = outbox::Letter {
                 through: OsIpcSender::from_handle(through),
                 message: full_message,

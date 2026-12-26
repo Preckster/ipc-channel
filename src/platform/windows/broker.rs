@@ -86,38 +86,38 @@ use std::time::Duration;
 use std::{io, mem};
 
 use uuid::Uuid;
-use windows::Wdk::Storage::FileSystem::{FILE_INFORMATION_CLASS, NtQueryInformationFile};
+use windows::core::{Error as WinError, PCSTR};
+use windows::Wdk::Storage::FileSystem::{NtQueryInformationFile, FILE_INFORMATION_CLASS};
 use windows::Win32::Foundation::{
-    DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BAD_LENGTH,
+    DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, ERROR_BAD_LENGTH,
     ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_IO_INCOMPLETE,
     ERROR_IO_PENDING, ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE,
     STATUS_OBJECT_TYPE_MISMATCH, WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, FILE_TYPE_PIPE, GetFileType,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileA, GetFileType, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, FILE_TYPE_PIPE,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
-use windows::Win32::System::IO::{GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     CreateNamedPipeA, DisconnectNamedPipe, GetNamedPipeInfo, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_SERVER_END, PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE,
 };
 use windows::Win32::System::Threading::{
-    CreateEventA, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE, PROCESS_SYNCHRONIZE,
-    WaitForSingleObject,
+    CreateEventA, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE,
+    PROCESS_SYNCHRONIZE,
 };
-use windows::core::{Error as WinError, PCSTR};
+use windows::Win32::System::IO::{GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED};
 
 pub use super::large_send::{
-    CHECK_EVERY as LARGE_SEND_CHECK_EVERY, TIMED_OUT as LARGE_SEND_TIMED_OUT, large_send_limit,
-    set_large_send_limit,
+    large_send_limit, set_large_send_limit, CHECK_EVERY as LARGE_SEND_CHECK_EVERY,
+    TIMED_OUT as LARGE_SEND_TIMED_OUT,
 };
 pub use super::outbox::let_sends_of_this_thread_wait;
 use super::outbox::{Load, Outbox};
 use super::{
-    CURRENT_PROCESS_HANDLE, OsIpcReceiver, OsIpcSender, WinHandle, dup_handle, large_send,
-    make_pipe_id, make_pipe_name, move_handle_to_process,
+    dup_handle, large_send, make_pipe_id, make_pipe_name, move_handle_to_process, OsIpcReceiver,
+    OsIpcSender, WinHandle, CURRENT_PROCESS_HANDLE,
 };
 
 /// What stands for a handle while it is in a message.
@@ -280,9 +280,9 @@ fn take_places_to_child(
     let mut waiting = account.to_child();
     let handles = waiting.handles.saturating_add(shared_bytes.len());
     let bytes = waiting.shared_bytes.saturating_add(of_the_message);
-    let too_much_memory = of_the_message != 0 &&
-        waiting.shared_bytes != 0 &&
-        bytes > MOST_SHARED_IN_TRANSIT_TO_A_CHILD;
+    let too_much_memory = of_the_message != 0
+        && waiting.shared_bytes != 0
+        && bytes > MOST_SHARED_IN_TRANSIT_TO_A_CHILD;
     if handles > MOST_IN_TRANSIT_TO_A_CHILD || too_much_memory {
         return Err(error(
             ERROR_NOT_ENOUGH_QUOTA,
@@ -483,7 +483,12 @@ fn is_plausible_handle(number: u64) -> bool {
 /// On a synchronous file object this waits for a read or write that is under way on it, so it
 /// is only called on the thread that serves the child.
 fn take_in(handle: &WinHandle, receiving: bool) -> Result<bool, WinError> {
-    let refused = || error(ERROR_INVALID_HANDLE, "not an end of a channel of this library");
+    let refused = || {
+        error(
+            ERROR_INVALID_HANDLE,
+            "not an end of a channel of this library",
+        )
+    };
     let mut status = IO_STATUS_BLOCK::default();
     let mut mode = 0u32;
     let asked = unsafe {
@@ -1002,10 +1007,10 @@ fn answer_request(request: &[u8], process: &WinHandle, account: &Arc<Account>) -
             })
         },
         OP_CHANNELS
-            if items.len() == count &&
-                items.iter().all(|&kind| {
-                    kind == CHANNEL_PLAIN || kind == CHANNEL_FOR_A_LARGE_MESSAGE
-                }) =>
+            if items.len() == count
+                && items
+                    .iter()
+                    .all(|&kind| kind == CHANNEL_PLAIN || kind == CHANNEL_FOR_A_LARGE_MESSAGE) =>
         {
             channels_for_child(items, process).map(|numbers| {
                 numbers

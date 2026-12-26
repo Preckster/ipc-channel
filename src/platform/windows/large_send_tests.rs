@@ -21,23 +21,22 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{env, io, mem, thread};
 
+use windows::core::HRESULT;
 use windows::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, ERROR_TIMEOUT,
 };
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::core::HRESULT;
 
 use super::super::tests::send_stated_data;
 use super::super::{
-    AtomicMode, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver, OsIpcSender, WinIpcError, broker,
-    channel, write_buf,
+    broker, channel, write_buf, AtomicMode, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
+    OsIpcSender, WinIpcError,
 };
-use super::{PATIENCE, accept, big_data};
+use super::{accept, big_data, PATIENCE};
 use crate::ipc::IpcMessage;
 use crate::platform::limits::MAX_MESSAGE_LEN;
 use crate::test::{get_channel_name_arg, spawn_server};

@@ -10,13 +10,13 @@
 //! Topic `channel-ends`. Each has a second child that is served meanwhile.
 
 use std::process::Child;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::ERROR_NOT_ENOUGH_QUOTA;
 
-use super::outbox::{Letter, Load, MOST_BYTES_FOR_A_CHILD, MOST_WRITERS_FOR_A_CHILD, post};
+use super::outbox::{post, Letter, Load, MOST_BYTES_FOR_A_CHILD, MOST_WRITERS_FOR_A_CHILD};
 use super::partial_tests::{begin, write};
 use super::*;
 use crate::test::{get_channel_name_arg, spawn_server};
@@ -30,6 +30,11 @@ const LARGE: usize = 1024 * 1024;
 
 fn say(to: &OsIpcSender, data: &[u8]) {
     to.send(data, vec![], vec![]).unwrap();
+}
+
+/// The data of the next message. A test that would wait for ever fails instead.
+fn hear(from: &OsIpcReceiver) -> Vec<u8> {
+    from.try_recv_timeout(SOON).expect("no message").data
 }
 
 /// A started process that ends with the test.
@@ -97,7 +102,7 @@ fn cross_process_a_child_that_does_not_read_holds_no_send_up() {
     });
     let data = sent.recv_timeout(SOON).expect("a send waits for the child");
     eprintln!("step: all sent");
-    assert_eq!(from_other.recv().unwrap().data, b"all of it");
+    assert_eq!(hear(&from_other), b"all of it");
     eprintln!("step: the other child is served");
 
     // A thread that may wait does, behind what is queued.
@@ -112,7 +117,7 @@ fn cross_process_a_child_that_does_not_read_holds_no_send_up() {
     // And the first one gets everything, in order.
     say(&go, &[0; MESSAGES]);
     eprintln!("step: told to read");
-    assert_eq!(from_quiet.recv().unwrap().data, b"all of it");
+    assert_eq!(hear(&from_quiet), b"all of it");
     last.recv_timeout(SOON).expect("the waiting send ends");
 }
 
@@ -212,7 +217,7 @@ fn cross_process_a_child_that_stops_in_a_message_holds_no_receive_up() {
     let mut set = OsIpcReceiverSet::new().unwrap();
     let member = set.add(receivers.pop().unwrap()).unwrap();
     say(&other_ends[1].to_sender(), b"");
-    assert_eq!(from_other.recv().unwrap().data, b"all of it");
+    assert_eq!(hear(&from_other), b"all of it");
 
     say(&go, b"");
     for receiver in receivers {
