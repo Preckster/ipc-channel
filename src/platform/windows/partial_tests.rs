@@ -29,7 +29,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Write what a sender writes into a channel for a large message of `size` bytes, whose data is
 /// to come through `pipe`. Gives the tickets of the regions.
-fn announce(
+pub(super) fn announce(
     sender: &OsIpcSender,
     size: u64,
     regions: &[OsIpcSharedMemory],
@@ -64,14 +64,14 @@ fn announce(
 }
 
 /// Announce a large message and give the sending end of its data.
-fn begin(sender: &OsIpcSender, size: usize) -> OsIpcSender {
+pub(super) fn begin(sender: &OsIpcSender, size: usize) -> OsIpcSender {
     let (rest, receiver) = channel().unwrap();
     let pipe = receiver.reader.into_inner().handle.take();
     announce(sender, size as u64, &[], pipe);
     rest
 }
 
-fn write(rest: &OsIpcSender, bytes: &[u8]) -> bool {
+pub(super) fn write(rest: &OsIpcSender, bytes: &[u8]) -> bool {
     write_buf(&rest.handle, bytes, AtomicMode::Nonatomic).is_ok()
 }
 

@@ -47,9 +47,9 @@ impl MessageReader {
             return;
         }
         loop {
-            // Dropping what is taken closes it. `true`: the data of a large message stays in
-            // its pipe, which is closed unread.
-            if !matches!(self.take_message(true), Ok(None)) {
+            // Dropping what is taken closes it. The data of a large message stays in its pipe,
+            // which is closed unread.
+            if !matches!(self.take_message(), Ok(None)) {
                 return;
             }
             let had = self.read_buf.len();
@@ -65,6 +65,6 @@ impl MessageReader {
         }
         // A read that ends as it is cancelled has taken its bytes out of the pipe.
         self.cancel_io();
-        drop(self.take_message(true));
+        drop(self.take_message());
     }
 }

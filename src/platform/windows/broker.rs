@@ -113,6 +113,7 @@ pub use super::large_send::{
     CHECK_EVERY as LARGE_SEND_CHECK_EVERY, TIMED_OUT as LARGE_SEND_TIMED_OUT, large_send_limit,
     set_large_send_limit,
 };
+use super::outbox::{Load, Outbox};
 use super::{
     CURRENT_PROCESS_HANDLE, OsIpcReceiver, OsIpcSender, WinHandle, dup_handle, large_send,
     make_pipe_id, make_pipe_name, move_handle_to_process,
@@ -202,6 +203,8 @@ struct Account {
     /// Set when the child has ended and what was left has been closed. From then on nothing is
     /// deposited for the child. Only read and written with the lock on the table.
     closed: AtomicBool,
+    /// What waits to be written for the child (see `outbox`).
+    load: Arc<Mutex<Load>>,
 }
 
 #[derive(Debug, Default)]
@@ -314,13 +317,23 @@ pub(super) struct End {
     reader: Arc<OnceLock<Arc<Account>>>,
     /// Whether this is the receiving end, which takes the messages with it when it moves.
     receiving: bool,
+    /// The queue of what the first process sends through this end and its copies.
+    outbox: Arc<Outbox>,
 }
 
 impl End {
+    /// Where `send` puts a message instead of writing it: in a first process, if a child
+    /// reads the channel.
+    pub(super) fn write_later(&self) -> Option<(Arc<Outbox>, Arc<Mutex<Load>>)> {
+        let child = self.reader.get().filter(|_| !is_child())?;
+        Some((Arc::clone(&self.outbox), Arc::clone(&child.load)))
+    }
+
     fn given_by(child: &Arc<Account>) -> End {
         End {
             reader: Arc::new(OnceLock::from(Arc::clone(child))),
             receiving: false,
+            outbox: Arc::default(),
         }
     }
 
@@ -337,10 +350,12 @@ pub(super) fn know_both_ends(sending: &mut WinHandle, receiving: &mut WinHandle)
     sending.end = Some(End {
         reader: Arc::clone(&reader),
         receiving: false,
+        outbox: Arc::default(),
     });
     receiving.end = Some(End {
         reader,
         receiving: true,
+        outbox: Arc::default(),
     });
 }
 

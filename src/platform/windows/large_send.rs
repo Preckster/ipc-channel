@@ -147,7 +147,7 @@ pub(super) fn take_back(tickets: &[Ticket], error: WinError) -> WinError {
 }
 
 /// Whether the receiving end of the channel that `sender` writes to has been closed.
-fn receiver_is_gone(sender: &WinHandle) -> Option<WinError> {
+pub(super) fn receiver_is_gone(sender: &WinHandle) -> Option<WinError> {
     // Nothing is ever written towards a sending end, so there is nothing to look at; what
     // matters is whether Windows still has an other end to look at.
     match unsafe { PeekNamedPipe(sender.as_raw(), None, 0, None, None, None) } {

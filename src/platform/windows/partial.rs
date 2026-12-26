@@ -56,9 +56,28 @@ impl Drop for Tickets {
 pub(super) struct Large {
     /// The handles that the message brings, but for the pipe.
     pub(super) tickets: Tickets,
-    /// The pipe that the data comes through.
-    pub(super) pipe: WinHandle,
+    /// The pipe that the data comes through, with what has been read of it.
+    pub(super) pipe: MessageReader,
     pub(super) size: u64,
+}
+
+impl Large {
+    /// The whole message, for a receiver that is read by itself. `NoData` if `blocking_mode`
+    /// does not wait for the rest; what has arrived is kept for the next call.
+    pub(super) fn arrive(
+        &mut self,
+        blocking_mode: BlockingMode,
+    ) -> Result<IpcMessage, WinIpcError> {
+        // Before anything is allocated for it.
+        if self.size > MAX_MESSAGE_LEN as u64 {
+            return Err(too_long("data").into());
+        }
+        let data = self
+            .pipe
+            .read_raw_sized(self.size as usize, blocking_mode)?;
+        let handles = self.tickets.redeem()?;
+        assemble(handles, data)
+    }
 }
 
 /// An unfinished message in a set. A read of `pipe` is in flight.
@@ -256,7 +275,7 @@ impl OsIpcReceiverSet {
                 }
                 // A message that cannot be taken is an error for that message, not for
                 // the set and every other receiver in it.
-                let ipc_message = match reader.take_message(true) {
+                let ipc_message = match reader.take_message() {
                     Ok(Some(Taken::Whole(ipc_message))) => ipc_message,
                     // The reader waits with the message.
                     Ok(Some(Taken::Large(large))) => return self.park(reader, large, results),
@@ -323,7 +342,9 @@ impl OsIpcReceiverSet {
         let group = self
             .kept
             .group_of(channel.entry_id.expect("a reader of the set"));
-        let mut pipe = MessageReader::new(large.pipe);
+        let mut pipe = large.pipe;
+        // A `try_recv` may have left a read in flight, which was issued without the port.
+        pipe.cancel_io();
         pipe.set_port = Some(SetPort(self.iocp.as_raw()));
         let size = usize::try_from(large.size)
             .ok()
@@ -338,7 +359,7 @@ impl OsIpcReceiverSet {
                 CreateIoCompletionPort(pipe.handle.as_raw(), Some(self.iocp.as_raw()), key, 0)
             };
             joined.map_err(|error| refused(&error.into()))?;
-            if size > 0 {
+            if pipe.read_buf.len() < size {
                 read_on(&mut pipe, size).map_err(|error| refused(&error))?;
             }
             Ok(size)
@@ -356,7 +377,9 @@ impl OsIpcReceiverSet {
         };
         match begun {
             Err(message) => self.end(unfinished, Some(message), results),
-            Ok(0) => self.end(unfinished, None, results),
+            Ok(size) if unfinished.pipe.read_buf.len() >= size => {
+                self.end(unfinished, None, results)
+            },
             Ok(_) => {
                 self.kept.unfinished.push(unfinished);
                 // What is in the pipe already is taken at once.

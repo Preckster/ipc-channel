@@ -76,7 +76,6 @@ use windows::{
 
 mod aliased_cell;
 
-
 pub mod broker;
 
 mod wait_packet;
@@ -85,6 +84,8 @@ use self::aliased_cell::AliasedCell;
 use self::wait_packet::{SetPort, WaitPacket};
 
 mod large_send;
+
+mod outbox;
 
 #[cfg(test)]
 mod tests;
@@ -150,6 +151,9 @@ mod partial_tests;
 mod discard;
 #[cfg(test)]
 mod discard_tests;
+
+#[cfg(test)]
+mod channel_ends_tests;
 
 /// When we create the pipe, how big of a write buffer do we specify?
 ///
@@ -666,12 +670,16 @@ struct MessageReader {
     /// The wait by which the set hears that the read in flight has ended.
     /// Only held: dropping it ends the wait.
     _wait: Option<WaitPacket>,
+
+    /// A large message that was taken from the buffer and whose data has not all arrived.
+    /// Nothing more is taken from the channel before it: the order of a channel.
+    large: Option<Box<Large>>,
 }
 
 /// What a reader found in its buffer.
 enum Taken {
     Whole(IpcMessage),
-    /// A large message whose data is still in its pipe, for a set.
+    /// A large message whose data is still in its pipe.
     Large(Large),
 }
 
@@ -704,6 +712,7 @@ impl MessageReader {
             own_packet: None,
             set_port: None,
             _wait: None,
+            large: None,
         }
     }
 
@@ -1057,17 +1066,12 @@ impl MessageReader {
         }
     }
 
-    /// The next message in the buffer, whole: a large one is waited for.
-    fn get_message(&mut self) -> Result<Option<IpcMessage>, WinIpcError> {
-        Ok(self.take_message(false)?.map(|taken| match taken {
-            Taken::Whole(message) => message,
-            Taken::Large(_) => unreachable!("only a set leaves a large message unread"),
-        }))
-    }
+    /// The next message in the buffer. The data of a large one is left in its pipe.
+    fn take_message(&mut self) -> Result<Option<Taken>, WinIpcError> {
+        if let Some(large) = self.large.take() {
+            return Ok(Some(Taken::Large(*large)));
+        }
 
-    /// The next message in the buffer. With `for_a_set`, the data of a large one is left in
-    /// its pipe.
-    fn take_message(&mut self, for_a_set: bool) -> Result<Option<Taken>, WinIpcError> {
         // Never touch the buffer while it's still mutably aliased by the kernel!
         if self.r#async.is_some() {
             return Ok(None);
@@ -1085,7 +1089,7 @@ impl MessageReader {
             // The message leaves the buffer whether or not its handles can be had: a message
             // that failed once would fail for ever, and block the ones behind it.
             drain_bytes = Some(message.size());
-            result = self.message_with_handles(&message, for_a_set).map(Some);
+            result = self.message_with_handles(&message).map(Some);
         } else {
             drain_bytes = None;
             result = Ok(None);
@@ -1108,11 +1112,7 @@ impl MessageReader {
 
     /// A message from the buffer as the receiver gets it: its data, and the handles that it
     /// brought, exchanged for handles of this process.
-    fn message_with_handles(
-        &self,
-        message: &Message,
-        for_a_set: bool,
-    ) -> Result<Taken, WinIpcError> {
+    fn message_with_handles(&self, message: &Message) -> Result<Taken, WinIpcError> {
         let Some(mut oob) = message.oob_message()? else {
             return Ok(Taken::Whole(IpcMessage::new(
                 message.data().to_vec(),
@@ -1121,33 +1121,21 @@ impl MessageReader {
             )));
         };
 
-        if for_a_set {
-            if let Some((ticket, size)) = oob.big_data_receiver_ticket.take() {
-                // The pipe alone: the other handles stay in the table while the message waits.
-                let tickets = Tickets::new(oob);
-                let pipe = broker::redeem(&[ticket])?
-                    .pop()
-                    .expect("one handle for each ticket");
-                return Ok(Taken::Large(Large {
-                    tickets,
-                    pipe,
-                    size,
-                }));
-            }
+        if let Some((ticket, size)) = oob.big_data_receiver_ticket.take() {
+            // The pipe alone: the other handles stay in the table while the message waits.
+            let tickets = Tickets::new(oob);
+            let pipe = broker::redeem(&[ticket])?
+                .pop()
+                .expect("one handle for each ticket");
+            return Ok(Taken::Large(Large {
+                tickets,
+                pipe: MessageReader::new(pipe),
+                size,
+            }));
         }
 
-        let mut handles = oob.recover_handles()?;
-        let data = match handles.big_data_receiver_handle.take() {
-            Some((handle, big_data_size)) => {
-                let receiver = OsIpcReceiver::from_handle(handle);
-                // Before anything is allocated for it.
-                if big_data_size > MAX_MESSAGE_LEN as u64 {
-                    return Err(too_long("data").into());
-                }
-                receiver.recv_raw(big_data_size as usize)?
-            },
-            None => message.data().to_vec(),
-        };
+        let handles = oob.recover_handles()?;
+        let data = message.data().to_vec();
 
         win32_trace!(
             "[$ {:?}] get_message success -> {} bytes, {} channels, {} shmems",
@@ -1180,7 +1168,7 @@ impl MessageReader {
         self.entry_id = Some(entry_id);
         self.set_port = Some(SetPort(iocp.as_raw()));
 
-        if !self.read_buf.is_empty() {
+        if !self.read_buf.is_empty() || self.large.is_some() {
             return Ok(());
         }
 
@@ -1195,14 +1183,18 @@ impl MessageReader {
     /// Here the buffer size is known in advance,
     /// and the transfer doesn't have our typical message framing.
     ///
-    /// It's only valid to call this as the one and only call after creating a MessageReader.
-    fn read_raw_sized(mut self, size: usize) -> Result<Vec<u8>, WinIpcError> {
-        assert!(self.read_buf.is_empty());
-
-        while self.read_buf.len() < size {
+    /// With a `blocking_mode` that does not wait for ever, it can return `NoData`; the next
+    /// call then goes on where this one stopped.
+    fn read_raw_sized(
+        &mut self,
+        size: usize,
+        blocking_mode: BlockingMode,
+    ) -> Result<Vec<u8>, WinIpcError> {
+        // With a read in flight the buffer is with the kernel, and looks empty.
+        while self.r#async.is_some() || self.read_buf.len() < size {
             // Grows with what arrives, not with what the sender says is still to come.
             let len = self.read_buf.len();
-            if self.read_buf.capacity() == len {
+            if self.r#async.is_none() && self.read_buf.capacity() == len {
                 let more = len.max(PIPE_BUFFER_SIZE).min(size - len);
                 if self.read_buf.try_reserve_exact(more).is_err() {
                     // This process's own shortage, not the sender's: see `refused`.
@@ -1226,7 +1218,7 @@ impl MessageReader {
                 Err(err) => return Err(err),
                 Ok(()) => {},
             };
-            match self.fetch_async_result(BlockingMode::Blocking) {
+            match self.fetch_async_result(blocking_mode) {
                 Err(WinIpcError::ChannelClosed) => {
                     return Err(WinError::new(ERROR_BROKEN_PIPE.to_hresult(), "ReadFile").into());
                 },
@@ -1235,7 +1227,9 @@ impl MessageReader {
             };
         }
 
-        Ok(std::mem::take(&mut self.read_buf))
+        let mut data = std::mem::take(&mut self.read_buf);
+        data.truncate(size);
+        Ok(data)
     }
 
     /// Get raw handle of the receive port.
@@ -1371,7 +1365,7 @@ impl OsIpcReceiver {
         // cancel any outstanding IO request
         reader.cancel_io();
         // this is only okay if we have nothing in the read buf
-        Ok(reader.read_buf.is_empty())
+        Ok(reader.read_buf.is_empty() && reader.large.is_none())
     }
 
     pub fn consume(&self) -> OsIpcReceiver {
@@ -1383,19 +1377,47 @@ impl OsIpcReceiver {
     // This is only used for recv/try_recv/try_recv_timeout.  When this is added to an IpcReceiverSet, then
     // the implementation in select() is used.  It does much the same thing, but across multiple
     // channels.
-    fn receive_message(&self, mut blocking_mode: BlockingMode) -> Result<IpcMessage, WinIpcError> {
+    fn receive_message(&self, blocking_mode: BlockingMode) -> Result<IpcMessage, WinIpcError> {
         let mut reader = self.reader.borrow_mut();
         assert!(
             reader.entry_id.is_none(),
             "receive_message is only valid before this OsIpcReceiver was added to a Set"
         );
-        // This function loops, because in the case of a blocking read, we may need to
-        // read multiple sets of bytes from the pipe to receive a complete message.
+        // One time limit for the whole message, however many reads it takes.
+        let deadline = match blocking_mode {
+            BlockingMode::Timeout(duration) => Instant::now().checked_add(duration),
+            _ => None,
+        };
+        // This function loops, because we may need to read multiple sets of bytes from the
+        // pipe to receive a complete message. A sender can stop in the middle of one, so
+        // only `recv` waits for the rest; what has arrived stays in the reader.
         loop {
+            let mode = match deadline {
+                // Rounded up to a whole millisecond, which is what Windows counts.
+                Some(end) => BlockingMode::Timeout(
+                    end.saturating_duration_since(Instant::now()) + Duration::from_nanos(999_999),
+                ),
+                None => blocking_mode,
+            };
+            if let Some(mut large) = reader.large.take() {
+                return match large.arrive(mode) {
+                    Err(WinIpcError::NoData) => {
+                        reader.large = Some(large);
+                        Err(WinIpcError::NoData)
+                    },
+                    // An error for that message, not for the channel.
+                    result => Ok(result.unwrap_or_else(|error| refused(&error))),
+                };
+            }
+
             // First, try to fetch a message, in case we have one pending
             // in the reader's receive buffer
-            match reader.get_message() {
-                Ok(Some(ipc_message)) => return Ok(ipc_message),
+            match reader.take_message() {
+                Ok(Some(Taken::Whole(ipc_message))) => return Ok(ipc_message),
+                Ok(Some(Taken::Large(large))) => {
+                    reader.large = Some(Box::new(large));
+                    continue;
+                },
                 Ok(None) => {},
                 Err(WinIpcError::ChannelClosed) => return Err(WinIpcError::ChannelClosed),
                 // As in `select()`: an error for that message, not for the channel.
@@ -1411,11 +1433,7 @@ impl OsIpcReceiver {
             // The async read remains in flight in that case;
             // and another attempt at getting a result
             // can be done the next time we are called.
-            reader.fetch_async_result(blocking_mode)?;
-
-            // If we're not blocking, pretend that we are blocking, since we got part of
-            // a message already.  Keep reading until we get a complete message.
-            blocking_mode = BlockingMode::Blocking;
+            reader.fetch_async_result(mode)?;
         }
     }
 
@@ -1492,8 +1510,11 @@ impl OsIpcReceiver {
     /// consuming the receiver in the process.
     ///
     /// This is used for receiving data from the out-of-band big data buffer.
+    #[cfg(test)]
     fn recv_raw(self, size: usize) -> Result<Vec<u8>, WinIpcError> {
-        self.reader.into_inner().read_raw_sized(size)
+        self.reader
+            .into_inner()
+            .read_raw_sized(size, BlockingMode::Blocking)
     }
 }
 
@@ -1610,7 +1631,12 @@ impl OsIpcSender {
                 },
                 OsIpcChannel::Receiver(r) => {
                     if !(r.prepare_for_transfer()?) {
-                        panic!("Sending receiver with outstanding partial read buffer, noooooo!  What should even happen?");
+                        // A child can leave a message unfinished, so this is no panic.
+                        return Err(WinError::new(
+                            ERROR_INVALID_DATA.to_hresult(),
+                            "a receiver with an unfinished message cannot be sent",
+                        )
+                        .into());
                     }
 
                     let handle = r.reader.into_inner().handle.take();
@@ -1664,6 +1690,24 @@ impl OsIpcSender {
                 slice::from_raw_parts(&header as *const _ as *const u8, mem::size_of_val(&header))
             };
             full_message.extend_from_slice(header_bytes);
+        }
+
+        // A child that does not read must not hold this thread up (see `outbox`).
+        if let Some((queue, load)) = self.handle.end.as_ref().and_then(|end| end.write_later()) {
+            let large = big_data_sender.map(|sender| (sender, data.to_vec()));
+            if large.is_none() {
+                full_message.extend_from_slice(data);
+            }
+            full_message.extend_from_slice(&oob_data);
+            let through = dup_handle(&self.handle)
+                .map_err(|error| large_send::take_back(&tickets, error))?;
+            let letter = outbox::Letter {
+                through: OsIpcSender::from_handle(through),
+                message: full_message,
+                large,
+                tickets,
+            };
+            return Ok(outbox::post(queue, load, letter)?);
         }
 
         if let Some(big_data_sender) = big_data_sender {
