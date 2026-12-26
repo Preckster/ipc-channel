@@ -96,9 +96,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileA, FileNameInfo, GetFileInformationByHandleEx, GetFileType, ReadFile, WriteFile,
-    FILE_FLAG_FIRST_PIPE_INSTANCE,
-    FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, FILE_TYPE_PIPE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_MODE, FILE_TYPE_PIPE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
     CreateNamedPipeA, DisconnectNamedPipe, GetNamedPipeInfo, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,

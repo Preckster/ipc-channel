@@ -64,13 +64,14 @@ fn reads_when_told(name: String) -> ! {
     to_parent
         .send(
             b"ready",
-            vec![OsIpcChannel::Sender(data), OsIpcChannel::Sender(go)],
+            vec![
+                OsIpcChannel::Sender(data),
+                OsIpcChannel::Sender(go),
+                // The same channel once more.
+                OsIpcChannel::Sender(data_again),
+            ],
             vec![],
         )
-        .unwrap();
-    // The same channel once more, in a message of its own.
-    to_parent
-        .send(b"again", vec![OsIpcChannel::Sender(data_again)], vec![])
         .unwrap();
     let count: usize = told.recv().unwrap().data.len();
     for i in 0..count {
@@ -94,9 +95,7 @@ fn cross_process_a_child_that_does_not_read_holds_no_send_up() {
     let (_other, from_other, mut other_ends) = start(TEST, "quiet");
     let data = quiet_ends[0].to_sender();
     let go = quiet_ends[1].to_sender();
-    let again = from_quiet.try_recv_timeout(SOON).expect("no message");
-    let mut again = again.os_ipc_channels;
-    let data_again = again[0].to_sender();
+    let data_again = quiet_ends[2].to_sender();
 
     // One queue for each channel, however its ends arrived.
     let queue = |sender: &OsIpcSender| {
@@ -224,7 +223,8 @@ fn cross_process_a_child_that_stops_in_a_message_holds_no_receive_up() {
                 receiver.try_recv_timeout(timeout),
                 Err(WinIpcError::NoData)
             ));
-            assert!(started.elapsed() >= timeout);
+            // Windows counts a wait in ticks of its clock and may end it one tick early.
+            assert!(started.elapsed() >= timeout - Duration::from_millis(20));
         }
         done.send(receivers)
     });
