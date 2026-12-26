@@ -16,10 +16,12 @@ use std::time::Duration;
 use windows::core::PCSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileA, ReadFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileA, ReadFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
-use windows::Win32::System::Pipes::{CreateNamedPipeA, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE};
+use windows::Win32::System::Pipes::{
+    CreateNamedPipeA, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE,
+};
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess};
 
 use super::broker::testing::{duplicate_child_end, is_in_table, Client, AS_A_RECEIVING_END};
@@ -261,6 +263,38 @@ fn offered(client: &mut Client, number: u64) -> Option<bool> {
     Some(broker::redeem(&tickets).unwrap().pop().unwrap().overlapped)
 }
 
+/// The two ends of a pipe that is as this library makes them, but keeps messages apart.
+fn message_pipe() -> (WinHandle, WinHandle) {
+    let name = make_pipe_name(&make_pipe_id());
+    let name = PCSTR::from_raw(name.as_ptr() as *const u8);
+    let server = unsafe {
+        CreateNamedPipeA(
+            name,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_BYTE,
+            1,
+            4096,
+            4096,
+            0,
+            None,
+        )
+    }
+    .unwrap();
+    let other = unsafe {
+        CreateFileA(
+            name,
+            FILE_GENERIC_WRITE.0 | FILE_GENERIC_READ.0,
+            FILE_SHARE_MODE(0),
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            None,
+        )
+    }
+    .unwrap();
+    (WinHandle::new(server), WinHandle::new(other))
+}
+
 #[test]
 fn only_an_end_of_a_channel_of_this_library_is_taken_in() {
     let mut client = child();
@@ -269,6 +303,7 @@ fn only_an_end_of_a_channel_of_this_library_is_taken_in() {
     let sending = number_of(&sender.handle);
     let (synchronous, synchronous_other) = synchronous_pipe();
     let event = WinHandle::new(unsafe { CreateEventA(None, false, false, None) }.unwrap());
+    let (messages, messages_other) = message_pipe();
     for (number, expected) in [
         (number_of(&receiving) | AS_A_RECEIVING_END, Some(true)),
         (sending, Some(true)),
@@ -279,6 +314,8 @@ fn only_an_end_of_a_channel_of_this_library_is_taken_in() {
         (number_of(&synchronous) | AS_A_RECEIVING_END, None),
         (number_of(&synchronous_other), None),
         (number_of(&event) | AS_A_RECEIVING_END, None),
+        (number_of(&messages) | AS_A_RECEIVING_END, None),
+        (number_of(&messages_other), None),
     ] {
         assert_eq!(offered(&mut client, number), expected, "{number:#x}");
     }
