@@ -17,8 +17,9 @@ use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     CreateFileA, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
+use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{CreateNamedPipeA, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE};
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess};
 use windows::core::PCSTR;
@@ -350,11 +351,47 @@ fn taken_out(tickets: &[Ticket]) -> WinHandle {
 fn a_sender_that_a_child_deposited_is_not_waited_for() {
     let mut client = child();
     let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
-    let sender = OsIpcSender::from_handle(taken_out(&tickets));
-    let copy = sender.clone();
-    returns_soon(move || drop(sender));
+    // Not as a sender: what the child deposited is marked whatever it is taken for.
+    let handle = taken_out(&tickets);
+    let copy = dup_handle(&handle).unwrap();
+    returns_soon(move || drop(handle));
     returns_soon(move || drop(copy));
     end_the_read(&other, read);
+}
+
+/// A sending end that this process made itself.
+#[test]
+fn a_sender_of_the_first_process_is_not_waited_for() {
+    let (sender, receiver) = channel().unwrap();
+    let childs = dup_handle_to_process(
+        &sender.handle,
+        &WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()),
+    )
+    .unwrap();
+    let number = number_of(&childs) as usize;
+    let read = thread::spawn(move || {
+        let mut byte = [0u8];
+        let mut read = 0;
+        let handle = HANDLE(number as _);
+        unsafe { ReadFile(handle, Some(&mut byte), Some(&mut read), None) }.unwrap();
+    });
+    // Until the read is under way.
+    thread::sleep(Duration::from_millis(500));
+    // Not the last handle, so this returns at once.
+    drop(childs);
+    returns_soon(move || drop(sender));
+    assert!(!read.is_finished(), "nothing was read under way");
+
+    // The receiving end was opened for overlapped writes.
+    let pipe = receiver.reader.borrow().handle.as_raw();
+    let done = WinHandle::new(unsafe { CreateEventA(None, true, false, None) }.unwrap());
+    let mut overlapped: Box<OVERLAPPED> = Box::default();
+    overlapped.hEvent = done.as_raw();
+    let mut written = 0;
+    // A write that does not end at once is waited for below.
+    let _ = unsafe { WriteFile(pipe, Some(b"x"), None, Some(&mut *overlapped)) };
+    unsafe { GetOverlappedResult(pipe, &*overlapped, &mut written, true) }.unwrap();
+    read.join().unwrap();
 }
 
 #[test]

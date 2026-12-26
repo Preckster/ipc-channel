@@ -12,9 +12,10 @@
 //! under way on it. The first process closes handles on threads that serve all its children, so
 //! it must not wait there.
 //!
-//! The rule: a handle that a child deposited is closed on another thread, unless it is known to
-//! be an overlapped pipe. That holds for every kind of object, so the first process need not ask
-//! what it is. The sending ends of this library are synchronous, so they go that way too.
+//! The rule: a handle that a child deposited, and every sending end of a first process, is closed
+//! on another thread, unless it is known to be an overlapped pipe. For a deposited handle that
+//! holds for every kind of object, so the first process need not ask what it is. The sending ends
+//! of this library are synchronous.
 
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard};
@@ -27,7 +28,7 @@ use super::WinHandle;
 impl WinHandle {
     /// Whether the thread that lets go of this handle must leave closing it to another.
     pub(super) fn is_closed_elsewhere(&self) -> bool {
-        self.from_a_child && !self.overlapped
+        self.close_can_wait && !self.overlapped
     }
 }
 
