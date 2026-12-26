@@ -48,7 +48,8 @@ use windows::{
             ERROR_BROKEN_PIPE, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE,
             ERROR_IO_PENDING, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_NO_DATA,
             ERROR_NO_SYSTEM_RESOURCES, ERROR_OUTOFMEMORY, ERROR_PIPE_CONNECTED,
-            ERROR_TOO_MANY_OPEN_FILES, ERROR_WRITE_FAULT, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+            ERROR_TOO_MANY_OPEN_FILES, ERROR_WRITE_FAULT, HANDLE, INVALID_HANDLE_VALUE,
+            WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
             CreateFileA, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
@@ -1366,7 +1367,9 @@ impl Patience {
             BlockingMode::Blocking => false,
             BlockingMode::Nonblocking => self.reads >= MOST_READS_IN_A_PASS,
             // One read also with no time at all, to take what is there.
-            BlockingMode::Timeout(_) => self.reads > 0 && self.deadline.is_some_and(|end| now >= end),
+            BlockingMode::Timeout(_) => {
+                self.reads > 0 && self.deadline.is_some_and(|end| now >= end)
+            },
         };
         if spent {
             return Err(WinIpcError::NoData);

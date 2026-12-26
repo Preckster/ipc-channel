@@ -64,17 +64,12 @@ pub(super) struct Large {
 impl Large {
     /// The whole message, for a receiver that is read by itself. `NoData` if `patience` ends
     /// before the message does; what has arrived is kept for the next call.
-    pub(super) fn arrive(
-        &mut self,
-        patience: &mut Patience,
-    ) -> Result<IpcMessage, WinIpcError> {
+    pub(super) fn arrive(&mut self, patience: &mut Patience) -> Result<IpcMessage, WinIpcError> {
         // Before anything is allocated for it.
         if self.size > MAX_MESSAGE_LEN as u64 {
             return Err(too_long("data").into());
         }
-        let data = self
-            .pipe
-            .read_raw_sized(self.size as usize, patience)?;
+        let data = self.pipe.read_raw_sized(self.size as usize, patience)?;
         let handles = self.tickets.redeem()?;
         assemble(handles, data)
     }

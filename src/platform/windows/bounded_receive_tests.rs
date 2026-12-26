@@ -78,10 +78,7 @@ fn assert_returns_from_a_sender_that_does_not_stop(
         after_each_read(rest.clone(), pause, 1000);
         let result = receive(&receiver);
         AFTER_READ_WAIT.set(None);
-        assert!(
-            matches!(result, Err(WinIpcError::NoData)),
-            "large: {large}"
-        );
+        assert!(matches!(result, Err(WinIpcError::NoData)), "large: {large}");
         assert!(write(&rest, &[0; MESSAGE]));
         assert_eq!(receiver.recv().unwrap().data.len(), MESSAGE);
     }

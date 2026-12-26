@@ -17,9 +17,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_NOT_ENOUGH_QUOTA, ERROR_WRITE_FAULT};
 use windows::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_NOWAIT};
 
-use super::outbox::{
-    post, Letter, Load, Outbox, MOST_BYTES_FOR_A_CHILD, MOST_WRITERS_FOR_A_CHILD,
-};
+use super::outbox::{post, Letter, Load, Outbox, MOST_BYTES_FOR_A_CHILD, MOST_WRITERS_FOR_A_CHILD};
 use super::partial_tests::{begin, write};
 use super::*;
 use crate::test::{get_channel_name_arg, spawn_server};
@@ -176,6 +174,9 @@ fn a_message_written_only_in_part_is_an_error_and_the_queue_goes_on() {
     let error = (0..4)
         .find_map(|_| sender.send(&message, vec![], vec![]).err())
         .expect("a send to a full pipe");
+    let WinIpcError::WinError(error) = error else {
+        panic!("not an error of the write: {error}");
+    };
     assert_eq!(error.code(), ERROR_WRITE_FAULT.to_hresult());
 
     // The same from the thread that writes a queue, which goes on.
