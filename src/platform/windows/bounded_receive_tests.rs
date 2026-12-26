@@ -128,7 +128,7 @@ fn a_receiver_says_whether_a_message_has_begun() {
         let (sender, receiver) = channel().unwrap();
         assert!(!receiver.has_begun_message());
         // A read is left in flight, with nothing in it.
-        assert!(receiver.try_recv_timeout(short).is_err());
+        assert!(receiver.try_recv().is_err());
         assert!(!receiver.has_begun_message(), "large: {large}");
         let rest = if large {
             begin(&sender, MESSAGE)
@@ -138,14 +138,16 @@ fn a_receiver_says_whether_a_message_has_begun() {
             assert!(write(&sender, &header));
             sender.clone()
         };
-        // Twice: the second time what has arrived is behind a read in flight.
-        for _ in 0..2 {
-            assert!(matches!(
-                receiver.try_recv_timeout(short),
-                Err(WinIpcError::NoData)
-            ));
-            assert!(receiver.has_begun_message(), "large: {large}");
-        }
+        // A receive with a time cancels its read when the time is up.
+        assert!(matches!(
+            receiver.try_recv_timeout(short),
+            Err(WinIpcError::NoData)
+        ));
+        assert!(receiver.has_begun_message(), "large: {large}");
+        // `try_recv` leaves its read in flight: of a small message, what has arrived is then in
+        // the buffer of that read.
+        assert!(matches!(receiver.try_recv(), Err(WinIpcError::NoData)));
+        assert!(receiver.has_begun_message(), "large: {large}");
         assert!(write(&rest, &[0; MESSAGE]));
         assert_eq!(receiver.recv().unwrap().data.len(), MESSAGE);
         assert!(!receiver.has_begun_message(), "large: {large}");
