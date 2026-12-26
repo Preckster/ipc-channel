@@ -95,15 +95,19 @@ fn events(results: Vec<OsIpcSelectionResult>) -> Vec<Event> {
         .collect()
 }
 
+/// What the set reports in `time`. It ends with a look that begins after `time` and finds
+/// nothing, so a thread that did not run for all of `time` has still looked.
 fn all_within(set: &mut OsIpcReceiverSet, time: Duration) -> Vec<Event> {
     let start = Instant::now();
     let mut all = Vec::new();
-    while let Some(left) = time.checked_sub(start.elapsed()) {
-        if let Ok(results) = set.try_select_timeout(left) {
-            all.extend(events(results));
+    loop {
+        let left = time.saturating_sub(start.elapsed());
+        match set.try_select_timeout(left) {
+            Ok(results) => all.extend(events(results)),
+            Err(_) if left.is_zero() => return all,
+            Err(_) => {},
         }
     }
-    all
 }
 
 fn take(set: &mut OsIpcReceiverSet, count: usize) -> Vec<Event> {
@@ -278,11 +282,12 @@ fn a_group_at_its_bound_gets_every_message_whole() {
 }
 
 /// A group whose messages stand still gets its next one when the first of them is dropped, and
-/// another group does not wait at all.
+/// another group does not wait at all. Nothing expires while this is set up, and only the
+/// first message does afterwards, however slow the machine is.
 #[test]
 fn a_held_channel_is_read_when_a_message_of_its_group_expires() {
     let mut set = OsIpcReceiverSet::new().unwrap();
-    set.stall_limit = Some(Duration::from_millis(600));
+    set.stall_limit = None;
     let mut kept = Vec::new();
     let mut ids = Vec::new();
     let mut stall = |set: &mut OsIpcReceiverSet| {
@@ -291,9 +296,7 @@ fn a_held_channel_is_read_when_a_message_of_its_group_expires() {
         ids.push(id);
         assert!(all_within(set, Duration::from_millis(10)).is_empty());
     };
-    stall(&mut set);
-    thread::sleep(Duration::from_millis(500));
-    for _ in 1..MOST_OF_A_GROUP {
+    for _ in 0..MOST_OF_A_GROUP {
         stall(&mut set);
     }
     let (ninth, ninth_id) = member(&mut set, 1);
@@ -301,6 +304,13 @@ fn a_held_channel_is_read_when_a_message_of_its_group_expires() {
     ninth.send(b"ninth", vec![], vec![]).unwrap();
     other.send(b"other", vec![], vec![]).unwrap();
     assert_eq!(take(&mut set, 1), [whole(other_id, b"other")]);
+    // What was sent before that was taken in first.
+    assert_eq!(set.kept.unfinished.len(), MOST_OF_A_GROUP);
+    assert_eq!(held(&set), 1);
+    for unfinished in &mut set.kept.unfinished[1..] {
+        unfinished.stall.make_younger(Duration::from_secs(3600));
+    }
+    set.stall_limit = Some(Duration::from_millis(100));
     // Nothing arrives that would wake the set.
     let mut got = events(set.select().unwrap());
     if got.len() < 2 {
@@ -621,11 +631,13 @@ fn a_message_that_stands_still_is_dropped() {
 #[test]
 fn a_sender_that_could_not_run_while_the_set_was_busy_is_not_dropped() {
     let mut set = OsIpcReceiverSet::new().unwrap();
-    set.stall_limit = Some(Duration::from_millis(300));
+    // No limit yet: a pause while the message is taken in would use up its last call.
+    set.stall_limit = None;
     let (a, a_id) = member(&mut set, 0);
     let rest = begin(&a, 6);
     assert!(write(&rest, b"one"));
     assert!(all_within(&mut set, Duration::from_millis(50)).is_empty());
+    set.stall_limit = Some(Duration::from_millis(300));
     thread::sleep(Duration::from_millis(1500));
     // The first look after the limit drops nothing.
     assert!(set.try_select().is_err());
