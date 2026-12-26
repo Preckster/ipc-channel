@@ -592,6 +592,41 @@ fn a_region_that_is_not_as_long_as_stated_is_refused() {
     });
 }
 
+/// A section of 4096 bytes that is not of the page file, and the file that it was made over.
+fn section_over_a_file() -> (WinHandle, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!("ipc-channel-region-{}", uuid::Uuid::new_v4()));
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .expect("a file");
+    file.set_len(4096).expect("a file of 4096 bytes");
+    let handle = unsafe {
+        CreateFileMappingA(
+            HANDLE(file.as_raw_handle()),
+            None,
+            PAGE_READWRITE,
+            0,
+            4096,
+            None,
+        )
+    };
+    (WinHandle::new(handle.expect("a section")), path)
+}
+
+#[test]
+fn a_region_of_another_kind_is_refused() {
+    let (sender, receiver) = channel().unwrap();
+    let (other, path) = section_over_a_file();
+
+    assert_refused(&sender, &receiver, "another kind", |sender| {
+        send_region(sender, &other, 4096)
+    });
+    drop(other);
+    std::fs::remove_file(path).expect("nothing keeps the file");
+}
+
 #[test]
 fn a_region_is_mapped_no_further_than_stated() {
     let (sender, receiver) = channel().unwrap();

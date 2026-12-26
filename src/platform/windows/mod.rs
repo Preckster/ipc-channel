@@ -9,7 +9,7 @@
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `broker-handles`,
 // `large-send`, `receiver-set-drop`, `read-event`, `receiver-refused`, `transit-bound`,
-// `packet-is-a-hint`, `read-no-packet`, `unfinished-message` and `unreadable-cause`.
+// `packet-is-a-hint`, `read-no-packet`, `unfinished-message`, `unreadable-cause` and `region-kind`.
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
 use crate::platform::unfinished::{
@@ -48,7 +48,7 @@ use windows::{
             ERROR_BROKEN_PIPE, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE,
             ERROR_IO_PENDING, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_NO_DATA,
             ERROR_NO_SYSTEM_RESOURCES, ERROR_OUTOFMEMORY, ERROR_PIPE_CONNECTED,
-            ERROR_TOO_MANY_OPEN_FILES, ERROR_WRITE_FAULT, HANDLE, INVALID_HANDLE_VALUE,
+            ERROR_TOO_MANY_OPEN_FILES, ERROR_WRITE_FAULT, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
             WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
@@ -2355,6 +2355,42 @@ fn too_long(what: &str) -> WinError {
     )
 }
 
+/// `SECTION_BASIC_INFORMATION`, what `NtQuerySection` says of a section in its class 0.
+#[repr(C)]
+#[derive(Default)]
+struct SectionBasicInformation {
+    base_address: usize,
+    attributes: u32,
+    maximum_size: i64,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySection(
+        section: HANDLE,
+        class: i32,
+        information: *mut SectionBasicInformation,
+        length: usize,
+        returned: *mut usize,
+    ) -> NTSTATUS;
+}
+
+/// Whether `handle` is a section as [`OsIpcSharedMemory::new`] makes it: memory of the page file,
+/// committed, and nothing else. A handle that is no section, or that may not be asked, is not.
+fn is_of_our_kind(handle: &WinHandle) -> bool {
+    let mut information = SectionBasicInformation::default();
+    let status = unsafe {
+        NtQuerySection(
+            handle.as_raw(),
+            0,
+            &mut information,
+            mem::size_of::<SectionBasicInformation>(),
+            ptr::null_mut(),
+        )
+    };
+    status.is_ok() && information.attributes == SEC_COMMIT.0
+}
+
 #[derive(Debug)]
 pub struct OsIpcSharedMemory {
     handle: WinHandle,
@@ -2443,6 +2479,13 @@ impl OsIpcSharedMemory {
         handle: WinHandle,
         length: usize,
     ) -> Result<OsIpcSharedMemory, WinError> {
+        // Before it is mapped: only the kind of section that `new` makes is used.
+        if !is_of_our_kind(&handle) {
+            return Err(WinError::new(
+                ERROR_INVALID_DATA.to_hresult(),
+                "shared memory is not of the kind that this library makes",
+            ));
+        }
         let region = OsIpcSharedMemory::from_handle(handle, length)?;
         let mut information = MEMORY_BASIC_INFORMATION::default();
         let written = unsafe {
