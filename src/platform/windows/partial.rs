@@ -84,7 +84,7 @@ pub(super) struct Unfinished {
     /// The channel that the message came in. It is not read until the message has ended: the
     /// order of a channel.
     channel: MessageReader,
-    stall: Stall,
+    pub(super) stall: Stall,
     /// Whether the set has waited since the message was begun.
     waited: bool,
     /// How often it has been read since the set last waited.

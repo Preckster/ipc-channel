@@ -123,6 +123,13 @@ mod bounds {
             }
         }
 
+        /// Count the message as `time` younger than it is, so that a test can say which of its
+        /// messages stands still, however long it took to set them up.
+        #[cfg(all(test, target_os = "windows"))]
+        pub(crate) fn make_younger(&mut self, time: Duration) {
+            self.progress += time;
+        }
+
         /// The message now has `bytes` bytes.
         pub(crate) fn has(&mut self, bytes: usize) {
             if bytes > self.bytes {
