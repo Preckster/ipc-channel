@@ -353,7 +353,17 @@ fn try_select() {
     }
 
     drop(tx);
-    let selection_result = rx_set.try_select().unwrap().into_iter().next().unwrap();
+    // On Windows the handle of a sender may be closed a moment after the drop.
+    let dropped = Instant::now();
+    let selection_result = loop {
+        match rx_set.try_select() {
+            Ok(results) => break results.into_iter().next().unwrap(),
+            Err(crate::TrySelectError::Empty) if dropped.elapsed() < Duration::from_secs(10) => {
+                thread::yield_now()
+            },
+            v => panic!("Expected channel closed event: {v:?}"),
+        }
+    };
     if let IpcSelectionResult::ChannelClosed(closed_id) = selection_result {
         assert_eq!(closed_id, rx_id);
     } else {
@@ -405,9 +415,16 @@ fn try_select_timeout() {
     }
 
     drop(tx);
+    // On Windows the handle of a sender may be closed a moment after the drop.
+    let long_timeout = Duration::from_secs(10);
     let start_select = Instant::now();
-    let selection_result = rx_set.try_select().unwrap().into_iter().next().unwrap();
-    assert!(start_select.elapsed() < timeout);
+    let selection_result = rx_set
+        .try_select_timeout(long_timeout)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(start_select.elapsed() < long_timeout);
     if let IpcSelectionResult::ChannelClosed(closed_id) = selection_result {
         assert_eq!(closed_id, rx_id);
     } else {

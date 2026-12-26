@@ -363,9 +363,11 @@ fn a_sender_that_a_child_deposited_is_not_waited_for() {
 #[test]
 fn a_sender_of_the_first_process_is_not_waited_for() {
     let (sender, receiver) = channel().unwrap();
-    let childs =
-        dup_handle_to_process(&sender.handle, &WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()))
-            .unwrap();
+    let childs = dup_handle_to_process(
+        &sender.handle,
+        &WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()),
+    )
+    .unwrap();
     let number = number_of(&childs) as usize;
     let read = thread::spawn(move || {
         let mut byte = [0u8];
