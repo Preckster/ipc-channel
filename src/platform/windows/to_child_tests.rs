@@ -18,11 +18,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::Error as WinError;
-use windows::Win32::Foundation::{ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_IO_PENDING, ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::ReadFile;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, PROCESS_DUP_HANDLE, PROCESS_SYNCHRONIZE,
 };
+use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
 use super::super::broker::testing::{
     deposit_own_control_pipe, duplicate_child_end, serve_on_threads, waiting_behind, Client,
@@ -380,7 +383,11 @@ fn cross_process_whoever_keeps_the_control_pipe_of_a_child_that_ended_is_cut_off
         let mut byte = [0u8; 1];
         let mut count = 0;
         let pipe = HANDLE(number as _);
-        let result = unsafe { ReadFile(pipe, Some(&mut byte), Some(&mut count), None) };
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let result = match unsafe { ReadFile(pipe, Some(&mut byte), None, Some(&mut overlapped)) } {
+            Err(error) if error.code() != ERROR_IO_PENDING.to_hresult() => Err(error),
+            _ => unsafe { GetOverlappedResult(pipe, &overlapped, &mut count, true) },
+        };
         let said: &[u8] = if result.is_err() {
             b"cut off"
         } else {

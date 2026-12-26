@@ -9,24 +9,23 @@
 //! Tests of `OsIpcReceiver::discard`. Topic `discard`.
 
 use std::os::windows::io::BorrowedHandle;
-use std::process::Command;
 use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
+use windows::core::PCSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileA, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileA, ReadFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
-use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Pipes::{CreateNamedPipeA, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE};
+use windows::Win32::System::Pipes::{
+    CreateNamedPipeA, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE,
+};
 use windows::Win32::System::Threading::{CreateEventA, GetCurrentProcess};
-use windows::core::PCSTR;
 
-use super::broker::testing::{AS_A_RECEIVING_END, Client, duplicate_child_end, is_in_table};
+use super::broker::testing::{duplicate_child_end, is_in_table, Client, AS_A_RECEIVING_END};
 use super::broker::{ChildLink, Ticket, Transfer};
-use super::partial::Tickets;
 use super::*;
 use crate::platform::OsIpcSharedMemory;
 use crate::test::{get_channel_name_arg, spawn_server};
@@ -195,36 +194,6 @@ fn a_synchronous_receiver_is_not_waited_for() {
     discard_soon(OsIpcReceiver::from_handle(end));
 }
 
-/// The child reads on the same object. With `the_child_lets_go`, the handle that is discarded is
-/// the last one, and closing it waits for that read.
-#[test]
-fn a_synchronous_receiver_with_a_read_under_way_is_not_waited_for() {
-    for the_child_lets_go in [false, true] {
-        let (end, other) = synchronous_pipe();
-        let childs = dup_handle(&end).unwrap();
-        let number = childs.as_raw().0 as usize;
-        let read = thread::spawn(move || {
-            let mut byte = [0u8];
-            let mut read = 0;
-            let handle = HANDLE(number as _);
-            unsafe { ReadFile(handle, Some(&mut byte), Some(&mut read), None) }.unwrap();
-        });
-        // Until the read is under way.
-        thread::sleep(Duration::from_millis(500));
-        let kept = if the_child_lets_go {
-            drop(childs);
-            None
-        } else {
-            Some(childs)
-        };
-        discard_soon(OsIpcReceiver::from_handle(end));
-        assert!(!read.is_finished(), "nothing was read under way");
-        write_buf(&other, b"x", AtomicMode::Atomic).unwrap();
-        read.join().unwrap();
-        drop(kept);
-    }
-}
-
 /// A client for a link whose child is this process.
 fn child() -> Client {
     let link = ChildLink::new().unwrap();
@@ -263,24 +232,6 @@ fn a_deposited_receiver_is_still_read() {
     assert_taken(&tickets);
 }
 
-#[test]
-fn only_an_overlapped_pipe_that_is_called_a_receiving_end_is_known_as_one() {
-    let mut client = child();
-    let (_sender, receiver) = channel().unwrap();
-    let overlapped = receiver.reader.into_inner().handle.take();
-    let (synchronous, _other) = synchronous_pipe();
-    let event = WinHandle::new(unsafe { CreateEventA(None, false, false, None) }.unwrap());
-    for (handle, claim, known) in [
-        (&overlapped, AS_A_RECEIVING_END, true),
-        (&overlapped, 0, false),
-        (&synchronous, AS_A_RECEIVING_END, false),
-        (&event, AS_A_RECEIVING_END, false),
-    ] {
-        let brought = deposited(&mut client, number_of(handle) | claim);
-        assert_eq!(brought.overlapped, known);
-    }
-}
-
 /// A real child says of the receiving end that it sends that it is one.
 #[test]
 fn cross_process_a_receiver_that_a_child_sends_is_known_to_be_overlapped() {
@@ -306,9 +257,76 @@ fn cross_process_a_receiver_that_a_child_sends_is_known_to_be_overlapped() {
     assert!(receiver.reader.borrow().handle.overlapped);
 }
 
-/// The only handle of a synchronous pipe end with a read under way, as the first process has it
-/// after a child has deposited it. A write into the second handle ends the read.
-fn brought_with_a_read_under_way(client: &mut Client) -> (Vec<Ticket>, WinHandle, JoinHandle<()>) {
+/// Refused, or taken in as an end of a channel or as something else.
+fn offered(client: &mut Client, number: u64) -> Option<bool> {
+    let tickets = client.deposit(&[number]).ok()?;
+    Some(broker::redeem(&tickets).unwrap().pop().unwrap().overlapped)
+}
+
+/// The two ends of a pipe that is as this library makes them, but keeps messages apart.
+fn message_pipe() -> (WinHandle, WinHandle) {
+    let name = make_pipe_name(&make_pipe_id());
+    let name = PCSTR::from_raw(name.as_ptr() as *const u8);
+    let server = unsafe {
+        CreateNamedPipeA(
+            name,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_BYTE,
+            1,
+            4096,
+            4096,
+            0,
+            None,
+        )
+    }
+    .unwrap();
+    let other = unsafe {
+        CreateFileA(
+            name,
+            FILE_GENERIC_WRITE.0 | FILE_GENERIC_READ.0,
+            FILE_SHARE_MODE(0),
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            None,
+        )
+    }
+    .unwrap();
+    (WinHandle::new(server), WinHandle::new(other))
+}
+
+#[test]
+fn only_an_end_of_a_channel_of_this_library_is_taken_in() {
+    let mut client = child();
+    let (sender, receiver) = channel().unwrap();
+    let receiving = receiver.reader.into_inner().handle.take();
+    let sending = number_of(&sender.handle);
+    let (synchronous, synchronous_other) = synchronous_pipe();
+    let event = WinHandle::new(unsafe { CreateEventA(None, false, false, None) }.unwrap());
+    let (messages, messages_other) = message_pipe();
+    for (number, expected) in [
+        (number_of(&receiving) | AS_A_RECEIVING_END, Some(true)),
+        (sending, Some(true)),
+        (number_of(&event), Some(false)),
+        (number_of(&receiving), None),
+        (sending | AS_A_RECEIVING_END, None),
+        (number_of(&synchronous), None),
+        (number_of(&synchronous) | AS_A_RECEIVING_END, None),
+        (number_of(&synchronous_other), None),
+        (number_of(&event) | AS_A_RECEIVING_END, None),
+        (number_of(&messages) | AS_A_RECEIVING_END, None),
+        (number_of(&messages_other), None),
+    ] {
+        assert_eq!(offered(&mut client, number), expected, "{number:#x}");
+    }
+}
+
+/// The question about a synchronous end waits for the read under way on it. It is asked on the
+/// thread of the child that sent the end, so another child is served meanwhile.
+#[test]
+fn another_child_is_served_while_an_end_with_a_read_under_way_is_looked_at() {
+    let mut client = child();
+    let mut other_client = child();
     let (end, other) = synchronous_pipe();
     let number = number_of(&end) as usize;
     let read = thread::spawn(move || {
@@ -319,151 +337,15 @@ fn brought_with_a_read_under_way(client: &mut Client) -> (Vec<Ticket>, WinHandle
     });
     // Until the read is under way.
     thread::sleep(Duration::from_millis(500));
-    let tickets = client.deposit(&[number as u64]).unwrap();
-    // The copy in the table is the last one now.
-    drop(end);
-    (tickets, other, read)
-}
-
-/// Run `close` on a thread of its own, so that a close that waits fails the test.
-fn returns_soon(close: impl FnOnce() + Send + 'static) {
-    let (done, finished) = mpsc::channel();
-    thread::spawn(move || {
-        close();
-        done.send(())
-    });
-    finished
-        .recv_timeout(SOON)
-        .expect("closing waits for the read");
-}
-
-fn end_the_read(other: &WinHandle, read: JoinHandle<()>) {
-    assert!(!read.is_finished(), "nothing was read under way");
-    write_buf(other, b"x", AtomicMode::Atomic).unwrap();
-    read.join().unwrap();
-}
-
-fn taken_out(tickets: &[Ticket]) -> WinHandle {
-    broker::redeem(tickets).unwrap().pop().unwrap()
-}
-
-#[test]
-fn a_sender_that_a_child_deposited_is_not_waited_for() {
-    let mut client = child();
-    let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
-    // Not as a sender: what the child deposited is marked whatever it is taken for.
-    let handle = taken_out(&tickets);
-    let copy = dup_handle(&handle).unwrap();
-    returns_soon(move || drop(handle));
-    returns_soon(move || drop(copy));
-    end_the_read(&other, read);
-}
-
-/// A sending end that this process made itself.
-#[test]
-fn a_sender_of_the_first_process_is_not_waited_for() {
-    let (sender, receiver) = channel().unwrap();
-    let childs = dup_handle_to_process(
-        &sender.handle,
-        &WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()),
-    )
-    .unwrap();
-    let number = number_of(&childs) as usize;
-    let read = thread::spawn(move || {
-        let mut byte = [0u8];
-        let mut read = 0;
-        let handle = HANDLE(number as _);
-        unsafe { ReadFile(handle, Some(&mut byte), Some(&mut read), None) }.unwrap();
-    });
-    // Until the read is under way.
+    let asking = thread::spawn(move || client.deposit(&[number as u64]).is_err());
     thread::sleep(Duration::from_millis(500));
-    // Not the last handle, so this returns at once.
-    drop(childs);
-    returns_soon(move || drop(sender));
+    let (sender, _receiver) = channel().unwrap();
+    let sending = number_of(&sender.handle);
+    let (done, served) = mpsc::channel();
+    thread::spawn(move || done.send(offered(&mut other_client, sending)));
+    assert_eq!(served.recv_timeout(SOON), Ok(Some(true)));
     assert!(!read.is_finished(), "nothing was read under way");
-
-    // The receiving end was opened for overlapped writes.
-    let pipe = receiver.reader.borrow().handle.as_raw();
-    let done = WinHandle::new(unsafe { CreateEventA(None, true, false, None) }.unwrap());
-    let mut overlapped: Box<OVERLAPPED> = Box::default();
-    overlapped.hEvent = done.as_raw();
-    let mut written = 0;
-    // A write that does not end at once is waited for below.
-    let _ = unsafe { WriteFile(pipe, Some(b"x"), None, Some(&mut *overlapped)) };
-    unsafe { GetOverlappedResult(pipe, &*overlapped, &mut written, true) }.unwrap();
+    write_buf(&other, b"x", AtomicMode::Atomic).unwrap();
     read.join().unwrap();
-}
-
-#[test]
-fn a_region_that_a_child_deposited_is_not_waited_for() {
-    let mut client = child();
-    let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
-    let handle = taken_out(&tickets);
-    returns_soon(move || assert!(OsIpcSharedMemory::from_received_handle(handle, 16).is_err()));
-    end_the_read(&other, read);
-}
-
-#[test]
-fn a_dropped_part_of_a_message_is_not_waited_for() {
-    let mut client = child();
-    let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
-    let message = Tickets::new(OutOfBandMessage {
-        channel_tickets: vec![tickets[0]],
-        shmem_tickets: vec![],
-        big_data_receiver_ticket: None,
-    });
-    returns_soon(move || drop(message));
-    assert_taken(&tickets);
-    end_the_read(&other, read);
-}
-
-/// Where nothing could be copied, a move closes the source all the same.
-#[test]
-fn a_move_to_another_process_does_not_wait_to_close_the_source() {
-    let mut client = child();
-    let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
-    let handle = taken_out(&tickets);
-    returns_soon(move || {
-        let no_process = WinHandle::new(unsafe { CreateEventA(None, false, false, None) }.unwrap());
-        assert!(move_handle_to_process(handle, &no_process).is_err());
-    });
-    end_the_read(&other, read);
-}
-
-/// A close that waits holds up no other.
-#[test]
-fn a_handle_is_closed_while_another_one_waits() {
-    // In a process of its own: what other tests close would reach the same threads.
-    if std::env::var_os("IPC_TEST_ALONE").is_none() {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "platform::windows::discard_tests::a_handle_is_closed_while_another_one_waits",
-            ])
-            .env("IPC_TEST_ALONE", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
-    let mut client = child();
-    let (tickets, other, read) = brought_with_a_read_under_way(&mut client);
-    let waits = taken_out(&tickets);
-    returns_soon(move || drop(waits));
-    // Until its thread is in the close.
-    thread::sleep(Duration::from_millis(500));
-    for _ in 0..3 {
-        let (end, peer) = synchronous_pipe();
-        let brought = deposited(&mut client, number_of(&end));
-        drop(end);
-        drop(brought);
-        // The read ends with an error once the last handle of the other end is closed.
-        returns_soon(move || {
-            let mut byte = [0u8];
-            let mut read = 0;
-            let ended = unsafe { ReadFile(peer.as_raw(), Some(&mut byte), Some(&mut read), None) };
-            assert!(ended.is_err());
-        });
-    }
-    end_the_read(&other, read);
+    assert!(asking.join().unwrap(), "the end was taken in");
 }

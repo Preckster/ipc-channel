@@ -14,6 +14,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use windows::Win32::Storage::FileSystem::WriteFile;
+use windows::Win32::System::Pipes::{PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE};
 
 use super::broker::testing::is_in_table;
 use super::broker::{Ticket, Transfer};
@@ -22,14 +23,13 @@ use crate::ipc::{self, IpcReceiver};
 use crate::platform::unfinished::{MOST_IN_A_SET, MOST_OF_A_GROUP};
 use crate::platform::OsIpcSharedMemory;
 use crate::router::RouterProxy;
-use windows::Win32::System::Pipes::{PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE};
 
 const SOON: Duration = Duration::from_secs(1);
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Write what a sender writes into a channel for a large message of `size` bytes, whose data is
 /// to come through `pipe`. Gives the tickets of the regions.
-fn announce(
+pub(super) fn announce(
     sender: &OsIpcSender,
     size: u64,
     regions: &[OsIpcSharedMemory],
@@ -39,7 +39,7 @@ fn announce(
         .iter()
         .map(|region| Transfer::Copy(&region.handle, region.length as u64))
         .collect();
-    transfers.push(Transfer::Move(pipe));
+    transfers.push(Transfer::Receiver(pipe));
     let tickets = broker::deposit(transfers, sender.handle.end.as_ref()).unwrap();
     let (pipe_ticket, region_tickets) = tickets.split_last().unwrap();
     let oob = OutOfBandMessage {
@@ -64,14 +64,14 @@ fn announce(
 }
 
 /// Announce a large message and give the sending end of its data.
-fn begin(sender: &OsIpcSender, size: usize) -> OsIpcSender {
+pub(super) fn begin(sender: &OsIpcSender, size: usize) -> OsIpcSender {
     let (rest, receiver) = channel().unwrap();
     let pipe = receiver.reader.into_inner().handle.take();
     announce(sender, size as u64, &[], pipe);
     rest
 }
 
-fn write(rest: &OsIpcSender, bytes: &[u8]) -> bool {
+pub(super) fn write(rest: &OsIpcSender, bytes: &[u8]) -> bool {
     write_buf(&rest.handle, bytes, AtomicMode::Nonatomic).is_ok()
 }
 
@@ -722,8 +722,15 @@ fn a_write_of_nothing_ends_the_message() {
     let (a, a_id) = member(&mut set, 0);
     let rest = begin(&a, 6);
     assert!(all_within(&mut set, Duration::from_millis(50)).is_empty());
+    // A write of no bytes: `write_buf` writes none at all for an empty slice.
     let mut written = 0;
-    unsafe { WriteFile(rest.handle.as_raw(), Some(&[]), Some(&mut written), None) }.unwrap();
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let pipe = rest.handle.as_raw();
+    let started = unsafe { WriteFile(pipe, Some(&[]), None, Some(&mut overlapped)) };
+    if started.is_err_and(|error| error.code() != ERROR_IO_PENDING.to_hresult()) {
+        panic!("the write was not started");
+    }
+    unsafe { GetOverlappedResult(pipe, &overlapped, &mut written, true) }.unwrap();
     assert_eq!(take(&mut set, 1), [unreadable(a_id)]);
 }
 

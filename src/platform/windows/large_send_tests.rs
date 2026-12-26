@@ -15,14 +15,11 @@
 //! with a number, and whose limit no other test sees. That process prints what it measured; it
 //! is started with `--nocapture`, so the lines are in the output of `cargo test`.
 
-use std::env;
 use std::ffi::c_void;
-use std::io;
-use std::mem;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{env, io, mem, thread};
 
 use windows::core::HRESULT;
 use windows::Win32::Foundation::{
@@ -34,11 +31,10 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 
-use super::super::broker;
 use super::super::tests::send_stated_data;
 use super::super::{
-    channel, write_buf, AtomicMode, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver, OsIpcSender,
-    WinIpcError,
+    broker, channel, write_buf, AtomicMode, OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver,
+    OsIpcSender, WinIpcError,
 };
 use super::{accept, big_data, PATIENCE};
 use crate::ipc::IpcMessage;
@@ -139,6 +135,8 @@ fn send_large_on_a_thread(sender: OsIpcSender) -> (mpsc::Receiver<Sent>, OsIpcRe
     let (reply_sender, reply_receiver) = channel().unwrap();
     let (outcome_sender, outcome) = mpsc::channel();
     thread::spawn(move || {
+        // As a thread that serves this child only: it waits, and hears of an error.
+        broker::let_sends_of_this_thread_wait();
         let started = Instant::now();
         let result = sender.send(
             &big_data(),

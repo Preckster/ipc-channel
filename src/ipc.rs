@@ -264,6 +264,16 @@ where
             .map_err(TryRecvError::IpcError)
     }
 
+    /// Whether part of a message has arrived and not all of it, so that a `try_recv` or
+    /// `try_recv_timeout` that found no message did not find the channel idle. Windows only:
+    /// elsewhere those wait for the rest of a begun message, and this is `false`.
+    pub fn has_begun_message(&self) -> bool {
+        #[cfg(all(target_os = "windows", not(feature = "force-inprocess")))]
+        return self.os_receiver.has_begun_message();
+        #[cfg(not(all(target_os = "windows", not(feature = "force-inprocess"))))]
+        false
+    }
+
     /// Erase the type of the channel.
     ///
     /// Useful for adding routes to a `RouterProxy`.

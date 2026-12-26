@@ -48,12 +48,12 @@ use windows::{
             ERROR_BROKEN_PIPE, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE,
             ERROR_IO_PENDING, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_NO_DATA,
             ERROR_NO_SYSTEM_RESOURCES, ERROR_OUTOFMEMORY, ERROR_PIPE_CONNECTED,
-            ERROR_TOO_MANY_OPEN_FILES, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+            ERROR_TOO_MANY_OPEN_FILES, ERROR_WRITE_FAULT, HANDLE, INVALID_HANDLE_VALUE,
+            WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
-            CreateFileA, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
-            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, OPEN_EXISTING,
-            PIPE_ACCESS_DUPLEX,
+            CreateFileA, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+            FILE_GENERIC_WRITE, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
         },
         System::{
             Memory::{
@@ -76,8 +76,6 @@ use windows::{
 
 mod aliased_cell;
 
-mod close;
-
 pub mod broker;
 
 mod wait_packet;
@@ -86,6 +84,8 @@ use self::aliased_cell::AliasedCell;
 use self::wait_packet::{SetPort, WaitPacket};
 
 mod large_send;
+
+mod outbox;
 
 #[cfg(test)]
 mod tests;
@@ -152,6 +152,12 @@ mod discard;
 #[cfg(test)]
 mod discard_tests;
 
+#[cfg(test)]
+mod channel_ends_tests;
+
+#[cfg(test)]
+mod bounded_receive_tests;
+
 /// When we create the pipe, how big of a write buffer do we specify?
 ///
 /// This is reserved in the nonpaged pool.  The fragment size is the
@@ -202,7 +208,7 @@ unsafe fn create_duplex(pipe_name: &CString) -> Result<HANDLE, WinError> {
         FILE_SHARE_MODE(0),
         None, // lpSecurityAttributes
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_FLAG_OVERLAPPED,
         None,
     )
     .or_else(|_| {
@@ -309,7 +315,6 @@ struct OutOfBandMessage {
 struct RecoveredHandles {
     channel_handles: Vec<WinHandle>,
     shmem_handles: Vec<(WinHandle, u64)>, // handle and size
-    big_data_receiver_handle: Option<(WinHandle, u64)>, // handle and size
 }
 
 impl OutOfBandMessage {
@@ -346,13 +351,9 @@ impl OutOfBandMessage {
             .map(|&(_, size)| (next(), size))
             .collect();
         let channel_handles = self.channel_tickets.iter().map(|_| next()).collect();
-        let big_data_receiver_handle = self
-            .big_data_receiver_ticket
-            .map(|(_, size)| (next(), size));
         Ok(RecoveredHandles {
             channel_handles,
             shmem_handles,
-            big_data_receiver_handle,
         })
     }
 }
@@ -428,7 +429,6 @@ fn dup_handle(handle: &WinHandle) -> Result<WinHandle, WinError> {
     let mut copy = dup_handle_to_process(handle, &WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()))?;
     copy.end = handle.end.clone();
     copy.overlapped = handle.overlapped;
-    copy.close_can_wait = handle.close_can_wait;
     Ok(copy)
 }
 
@@ -445,11 +445,6 @@ fn move_handle_to_process(
     mut handle: WinHandle,
     other_process: &WinHandle,
 ) -> Result<WinHandle, WinError> {
-    // `DUPLICATE_CLOSE_SOURCE` closes on this thread, and also when nothing could be copied.
-    if handle.is_closed_elsewhere() {
-        // Dropping `handle` closes it.
-        return dup_handle_to_process(&handle, other_process);
-    }
     let result = dup_handle_to_process_with_flags(
         &handle,
         other_process,
@@ -470,9 +465,6 @@ struct WinHandle {
     /// Known to be a pipe opened for overlapped reads, on which `ReadFile` returns at once
     /// (topic `discard`). `false` also where that is not known.
     overlapped: bool,
-    /// Deposited by a child, or in a first process a sending end, or a copy of either
-    /// (see `close`).
-    close_can_wait: bool,
 }
 
 unsafe impl Send for WinHandle {}
@@ -484,7 +476,6 @@ impl Default for WinHandle {
             handle: INVALID_HANDLE_VALUE,
             end: None,
             overlapped: false,
-            close_can_wait: false,
         }
     }
 }
@@ -495,13 +486,21 @@ impl PartialEq for WinHandle {
     }
 }
 
+impl Drop for WinHandle {
+    fn drop(&mut self) {
+        if self.is_valid() {
+            let result = unsafe { CloseHandle(self.take_raw()) };
+            assert!(result.is_ok() || thread::panicking());
+        }
+    }
+}
+
 impl WinHandle {
     fn new(handle: HANDLE) -> WinHandle {
         WinHandle {
             handle,
             end: None,
             overlapped: false,
-            close_can_wait: false,
         }
     }
 
@@ -510,7 +509,6 @@ impl WinHandle {
             handle: INVALID_HANDLE_VALUE,
             end: None,
             overlapped: false,
-            close_can_wait: false,
         }
     }
 
@@ -670,13 +668,17 @@ struct MessageReader {
     /// The wait by which the set hears that the read in flight has ended.
     /// Only held: dropping it ends the wait.
     _wait: Option<WaitPacket>,
+
+    /// A large message that was taken from the buffer and whose data has not all arrived.
+    /// Nothing more is taken from the channel before it: the order of a channel.
+    large: Option<Box<Large>>,
 }
 
 /// What a reader found in its buffer.
 enum Taken {
     Whole(IpcMessage),
-    /// A large message whose data is still in its pipe, for a set.
-    Large(Large),
+    /// A large message whose data is still in its pipe.
+    Large(Box<Large>),
 }
 
 // We need to explicitly declare this, because of the raw pointer
@@ -708,6 +710,7 @@ impl MessageReader {
             own_packet: None,
             set_port: None,
             _wait: None,
+            large: None,
         }
     }
 
@@ -1061,17 +1064,24 @@ impl MessageReader {
         }
     }
 
-    /// The next message in the buffer, whole: a large one is waited for.
-    fn get_message(&mut self) -> Result<Option<IpcMessage>, WinIpcError> {
-        Ok(self.take_message(false)?.map(|taken| match taken {
-            Taken::Whole(message) => message,
-            Taken::Large(_) => unreachable!("only a set leaves a large message unread"),
-        }))
+    /// Whether part of a message has arrived and not all of it. For a reader in no set, after
+    /// a receive that returned `NoData`: no whole message waits in the buffer then.
+    fn has_begun_message(&self) -> bool {
+        // With a read in flight, what had arrived before it is in the buffer of that read. Only
+        // its length is looked at, which the kernel does not write.
+        let buffered = match &self.r#async {
+            Some(read) => unsafe { read.alias() }.buf.len(),
+            None => self.read_buf.len(),
+        };
+        self.large.is_some() || buffered > 0
     }
 
-    /// The next message in the buffer. With `for_a_set`, the data of a large one is left in
-    /// its pipe.
-    fn take_message(&mut self, for_a_set: bool) -> Result<Option<Taken>, WinIpcError> {
+    /// The next message in the buffer. The data of a large one is left in its pipe.
+    fn take_message(&mut self) -> Result<Option<Taken>, WinIpcError> {
+        if let Some(large) = self.large.take() {
+            return Ok(Some(Taken::Large(large)));
+        }
+
         // Never touch the buffer while it's still mutably aliased by the kernel!
         if self.r#async.is_some() {
             return Ok(None);
@@ -1089,7 +1099,7 @@ impl MessageReader {
             // The message leaves the buffer whether or not its handles can be had: a message
             // that failed once would fail for ever, and block the ones behind it.
             drain_bytes = Some(message.size());
-            result = self.message_with_handles(&message, for_a_set).map(Some);
+            result = self.message_with_handles(&message).map(Some);
         } else {
             drain_bytes = None;
             result = Ok(None);
@@ -1112,11 +1122,7 @@ impl MessageReader {
 
     /// A message from the buffer as the receiver gets it: its data, and the handles that it
     /// brought, exchanged for handles of this process.
-    fn message_with_handles(
-        &self,
-        message: &Message,
-        for_a_set: bool,
-    ) -> Result<Taken, WinIpcError> {
+    fn message_with_handles(&self, message: &Message) -> Result<Taken, WinIpcError> {
         let Some(mut oob) = message.oob_message()? else {
             return Ok(Taken::Whole(IpcMessage::new(
                 message.data().to_vec(),
@@ -1125,33 +1131,21 @@ impl MessageReader {
             )));
         };
 
-        if for_a_set {
-            if let Some((ticket, size)) = oob.big_data_receiver_ticket.take() {
-                // The pipe alone: the other handles stay in the table while the message waits.
-                let tickets = Tickets::new(oob);
-                let pipe = broker::redeem(&[ticket])?
-                    .pop()
-                    .expect("one handle for each ticket");
-                return Ok(Taken::Large(Large {
-                    tickets,
-                    pipe,
-                    size,
-                }));
-            }
+        if let Some((ticket, size)) = oob.big_data_receiver_ticket.take() {
+            // The pipe alone: the other handles stay in the table while the message waits.
+            let tickets = Tickets::new(oob);
+            let pipe = broker::redeem(&[ticket])?
+                .pop()
+                .expect("one handle for each ticket");
+            return Ok(Taken::Large(Box::new(Large {
+                tickets,
+                pipe: MessageReader::new(pipe),
+                size,
+            })));
         }
 
-        let mut handles = oob.recover_handles()?;
-        let data = match handles.big_data_receiver_handle.take() {
-            Some((handle, big_data_size)) => {
-                let receiver = OsIpcReceiver::from_handle(handle);
-                // Before anything is allocated for it.
-                if big_data_size > MAX_MESSAGE_LEN as u64 {
-                    return Err(too_long("data").into());
-                }
-                receiver.recv_raw(big_data_size as usize)?
-            },
-            None => message.data().to_vec(),
-        };
+        let handles = oob.recover_handles()?;
+        let data = message.data().to_vec();
 
         win32_trace!(
             "[$ {:?}] get_message success -> {} bytes, {} channels, {} shmems",
@@ -1184,7 +1178,7 @@ impl MessageReader {
         self.entry_id = Some(entry_id);
         self.set_port = Some(SetPort(iocp.as_raw()));
 
-        if !self.read_buf.is_empty() {
+        if !self.read_buf.is_empty() || self.large.is_some() {
             return Ok(());
         }
 
@@ -1199,14 +1193,18 @@ impl MessageReader {
     /// Here the buffer size is known in advance,
     /// and the transfer doesn't have our typical message framing.
     ///
-    /// It's only valid to call this as the one and only call after creating a MessageReader.
-    fn read_raw_sized(mut self, size: usize) -> Result<Vec<u8>, WinIpcError> {
-        assert!(self.read_buf.is_empty());
-
-        while self.read_buf.len() < size {
+    /// Where `patience` does not wait for ever, it can return `NoData`; the next call then goes
+    /// on where this one stopped.
+    fn read_raw_sized(
+        &mut self,
+        size: usize,
+        patience: &mut Patience,
+    ) -> Result<Vec<u8>, WinIpcError> {
+        // With a read in flight the buffer is with the kernel, and looks empty.
+        while self.r#async.is_some() || self.read_buf.len() < size {
             // Grows with what arrives, not with what the sender says is still to come.
             let len = self.read_buf.len();
-            if self.read_buf.capacity() == len {
+            if self.r#async.is_none() && self.read_buf.capacity() == len {
                 let more = len.max(PIPE_BUFFER_SIZE).min(size - len);
                 if self.read_buf.try_reserve_exact(more).is_err() {
                     // This process's own shortage, not the sender's: see `refused`.
@@ -1217,6 +1215,7 @@ impl MessageReader {
                     .into());
                 }
             }
+            let mode = patience.next_read()?;
             // Because our handle is asynchronous, we have to do a two-part read --
             // first issue the operation, then wait for its completion.
             match self.start_read() {
@@ -1230,7 +1229,7 @@ impl MessageReader {
                 Err(err) => return Err(err),
                 Ok(()) => {},
             };
-            match self.fetch_async_result(BlockingMode::Blocking) {
+            match self.fetch_async_result(mode) {
                 Err(WinIpcError::ChannelClosed) => {
                     return Err(WinError::new(ERROR_BROKEN_PIPE.to_hresult(), "ReadFile").into());
                 },
@@ -1239,7 +1238,9 @@ impl MessageReader {
             };
         }
 
-        Ok(std::mem::take(&mut self.read_buf))
+        let mut data = std::mem::take(&mut self.read_buf);
+        data.truncate(size);
+        Ok(data)
     }
 
     /// Get raw handle of the receive port.
@@ -1258,23 +1259,57 @@ enum AtomicMode {
 
 /// Write data to a handle.
 ///
-/// In `Atomic` mode, this panics if the data can't be written in a single system call.
+/// In `Atomic` mode, it is an error if a single system call does not write all of the data. A
+/// pipe that another process shares can be set by it to not wait (`PIPE_NOWAIT`), and a write to
+/// it then writes less than asked when the pipe is full.
 fn write_buf(handle: &WinHandle, bytes: &[u8], atomic: AtomicMode) -> Result<(), WinError> {
     let total = bytes.len();
     if total == 0 {
         return Ok(());
     }
 
+    // The handle is opened for overlapped writes, so that a read that another process has under
+    // way on the same file object does not hold the write up. A write of this library still
+    // returns when Windows has taken the bytes.
+    let event = WinHandle::new(unsafe { CreateEventA(None, true, false, None) }?);
     let mut written = 0;
     while written < total {
         let mut sz: u32 = 0;
         let bytes_to_write = &bytes[written..];
-        unsafe { WriteFile(handle.as_raw(), Some(bytes_to_write), Some(&mut sz), None)? }
+        // SAFETY: an `OVERLAPPED` of zeros is a valid one. It and `bytes` are not left before
+        // `GetOverlappedResult` has said that the write is over.
+        let mut overlapped: Box<OVERLAPPED> = Box::new(unsafe { mem::zeroed() });
+        // The low bit: nothing is queued to a completion port that another process has put
+        // the handle on (topic `read-no-packet`).
+        overlapped.hEvent = HANDLE((event.as_raw().0 as usize | 1) as *mut _);
+        match unsafe {
+            WriteFile(
+                handle.as_raw(),
+                Some(bytes_to_write),
+                None,
+                Some(&mut *overlapped),
+            )
+        } {
+            Err(error) if error.code() != ERROR_IO_PENDING.to_hresult() => return Err(error),
+            _ => {},
+        }
+        loop {
+            match unsafe { GetOverlappedResult(handle.as_raw(), &*overlapped, &mut sz, true) } {
+                // Not over yet, although this asked to wait: ask again rather than leave.
+                Err(error) if error.code() == ERROR_IO_INCOMPLETE.to_hresult() => {
+                    thread::sleep(Duration::from_millis(1))
+                },
+                result => break result?,
+            }
+        }
         written += sz as usize;
         match atomic {
             AtomicMode::Atomic => {
                 if written != total {
-                    panic!("Windows IPC write_buf expected to write full buffer, but only wrote partial (wrote {} out of {} bytes)", written, total);
+                    return Err(WinError::new(
+                        ERROR_WRITE_FAULT.to_hresult(),
+                        "a message was written only in part",
+                    ));
                 }
             },
             AtomicMode::Nonatomic => {
@@ -1298,6 +1333,55 @@ enum BlockingMode {
     Blocking,
     Nonblocking,
     Timeout(Duration),
+}
+
+/// How long one receive goes on reading (topic `channel-ends`). A sender can write in pieces of
+/// any size without end, so a receive that must not wait is bounded here: `try_recv` by the
+/// number of reads, `try_recv_timeout` by its deadline.
+struct Patience {
+    mode: BlockingMode,
+    /// One time limit for the whole message, however many reads it takes.
+    deadline: Option<Instant>,
+    reads: usize,
+}
+
+impl Patience {
+    fn new(mode: BlockingMode) -> Patience {
+        let deadline = match mode {
+            BlockingMode::Timeout(duration) => Instant::now().checked_add(duration),
+            _ => None,
+        };
+        Patience {
+            mode,
+            deadline,
+            reads: 0,
+        }
+    }
+
+    /// How to wait for one more read, or `NoData` if there is to be none. What has arrived
+    /// stays in the reader.
+    fn next_read(&mut self) -> Result<BlockingMode, WinIpcError> {
+        let now = Instant::now();
+        let spent = match self.mode {
+            BlockingMode::Blocking => false,
+            BlockingMode::Nonblocking => self.reads >= MOST_READS_IN_A_PASS,
+            // One read also with no time at all, to take what is there.
+            BlockingMode::Timeout(_) => {
+                self.reads > 0 && self.deadline.is_some_and(|end| now >= end)
+            },
+        };
+        if spent {
+            return Err(WinIpcError::NoData);
+        }
+        self.reads += 1;
+        Ok(match self.deadline {
+            // Rounded up to a whole millisecond, which is what Windows counts.
+            Some(end) => BlockingMode::Timeout(
+                end.saturating_duration_since(now) + Duration::from_nanos(999_999),
+            ),
+            None => self.mode,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -1346,7 +1430,7 @@ impl OsIpcReceiver {
         // cancel any outstanding IO request
         reader.cancel_io();
         // this is only okay if we have nothing in the read buf
-        Ok(reader.read_buf.is_empty())
+        Ok(reader.read_buf.is_empty() && reader.large.is_none())
     }
 
     pub fn consume(&self) -> OsIpcReceiver {
@@ -1358,19 +1442,36 @@ impl OsIpcReceiver {
     // This is only used for recv/try_recv/try_recv_timeout.  When this is added to an IpcReceiverSet, then
     // the implementation in select() is used.  It does much the same thing, but across multiple
     // channels.
-    fn receive_message(&self, mut blocking_mode: BlockingMode) -> Result<IpcMessage, WinIpcError> {
+    fn receive_message(&self, blocking_mode: BlockingMode) -> Result<IpcMessage, WinIpcError> {
         let mut reader = self.reader.borrow_mut();
         assert!(
             reader.entry_id.is_none(),
             "receive_message is only valid before this OsIpcReceiver was added to a Set"
         );
-        // This function loops, because in the case of a blocking read, we may need to
-        // read multiple sets of bytes from the pipe to receive a complete message.
+        let mut patience = Patience::new(blocking_mode);
+        // This function loops, because we may need to read multiple sets of bytes from the
+        // pipe to receive a complete message. A sender can stop in the middle of one, so
+        // only `recv` waits for the rest; what has arrived stays in the reader.
         loop {
+            if let Some(mut large) = reader.large.take() {
+                return match large.arrive(&mut patience) {
+                    Err(WinIpcError::NoData) => {
+                        reader.large = Some(large);
+                        Err(WinIpcError::NoData)
+                    },
+                    // An error for that message, not for the channel.
+                    result => Ok(result.unwrap_or_else(|error| refused(&error))),
+                };
+            }
+
             // First, try to fetch a message, in case we have one pending
             // in the reader's receive buffer
-            match reader.get_message() {
-                Ok(Some(ipc_message)) => return Ok(ipc_message),
+            match reader.take_message() {
+                Ok(Some(Taken::Whole(ipc_message))) => return Ok(ipc_message),
+                Ok(Some(Taken::Large(large))) => {
+                    reader.large = Some(large);
+                    continue;
+                },
                 Ok(None) => {},
                 Err(WinIpcError::ChannelClosed) => return Err(WinIpcError::ChannelClosed),
                 // As in `select()`: an error for that message, not for the channel.
@@ -1378,6 +1479,7 @@ impl OsIpcReceiver {
             }
 
             // Then, issue a read if we don't have one already in flight.
+            let mode = patience.next_read()?;
             reader.start_read()?;
 
             // Attempt to complete the read.
@@ -1386,11 +1488,7 @@ impl OsIpcReceiver {
             // The async read remains in flight in that case;
             // and another attempt at getting a result
             // can be done the next time we are called.
-            reader.fetch_async_result(blocking_mode)?;
-
-            // If we're not blocking, pretend that we are blocking, since we got part of
-            // a message already.  Keep reading until we get a complete message.
-            blocking_mode = BlockingMode::Blocking;
+            reader.fetch_async_result(mode)?;
         }
     }
 
@@ -1407,6 +1505,11 @@ impl OsIpcReceiver {
     pub fn try_recv_timeout(&self, duration: Duration) -> Result<IpcMessage, WinIpcError> {
         win32_trace!("try_recv_timeout");
         self.receive_message(BlockingMode::Timeout(duration))
+    }
+
+    /// See `IpcReceiver::has_begun_message`.
+    pub fn has_begun_message(&self) -> bool {
+        self.reader.borrow().has_begun_message()
     }
 
     /// Do a pipe connect.
@@ -1467,8 +1570,11 @@ impl OsIpcReceiver {
     /// consuming the receiver in the process.
     ///
     /// This is used for receiving data from the out-of-band big data buffer.
+    #[cfg(test)]
     fn recv_raw(self, size: usize) -> Result<Vec<u8>, WinIpcError> {
-        self.reader.into_inner().read_raw_sized(size)
+        self.reader
+            .into_inner()
+            .read_raw_sized(size, &mut Patience::new(BlockingMode::Blocking))
     }
 }
 
@@ -1493,11 +1599,7 @@ impl OsIpcSender {
         MAX_FRAGMENT_SIZE
     }
 
-    fn from_handle(mut handle: WinHandle) -> OsIpcSender {
-        // A sending end is synchronous (see `close`).
-        if !broker::is_child() {
-            handle.close_can_wait = true;
-        }
+    fn from_handle(handle: WinHandle) -> OsIpcSender {
         OsIpcSender { handle }
     }
 
@@ -1589,7 +1691,12 @@ impl OsIpcSender {
                 },
                 OsIpcChannel::Receiver(r) => {
                     if !(r.prepare_for_transfer()?) {
-                        panic!("Sending receiver with outstanding partial read buffer, noooooo!  What should even happen?");
+                        // A child can leave a message unfinished, so this is no panic.
+                        return Err(WinError::new(
+                            ERROR_INVALID_DATA.to_hresult(),
+                            "a receiver with an unfinished message cannot be sent",
+                        )
+                        .into());
                     }
 
                     let handle = r.reader.into_inner().handle.take();
@@ -1643,6 +1750,42 @@ impl OsIpcSender {
                 slice::from_raw_parts(&header as *const _ as *const u8, mem::size_of_val(&header))
             };
             full_message.extend_from_slice(header_bytes);
+        }
+
+        // A child that does not read must not hold this thread up (see `outbox`).
+        // A thread that may wait writes by itself, further down, if nothing is queued.
+        if let Some((queue, load)) = self
+            .handle
+            .end
+            .as_ref()
+            .and_then(|end| end.write_later(&self.handle))
+            .filter(|(queue, _)| !(outbox::may_wait() && queue.is_idle()))
+        {
+            let (reply, result) = if outbox::may_wait() {
+                let (reply, result) = std::sync::mpsc::channel();
+                (Some(reply), Some(result))
+            } else {
+                (None, None)
+            };
+            let large = big_data_sender.map(|sender| (sender, data.to_vec()));
+            if large.is_none() {
+                full_message.extend_from_slice(data);
+            }
+            full_message.extend_from_slice(&oob_data);
+            let through =
+                dup_handle(&self.handle).map_err(|error| large_send::take_back(&tickets, error))?;
+            let letter = outbox::Letter {
+                through: OsIpcSender::from_handle(through),
+                message: full_message,
+                large,
+                tickets,
+                reply,
+            };
+            outbox::post(queue, load, letter)?;
+            if let Some(result) = result {
+                result.recv().expect("the writer answers each message")?;
+            }
+            return Ok(());
         }
 
         if let Some(big_data_sender) = big_data_sender {

@@ -80,42 +80,44 @@ use std::os::windows::io::{
     AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use std::{io, mem};
 
 use uuid::Uuid;
-use windows::Wdk::Storage::FileSystem::{FILE_INFORMATION_CLASS, NtQueryInformationFile};
+use windows::core::{Error as WinError, PCSTR};
+use windows::Wdk::Storage::FileSystem::{NtQueryInformationFile, FILE_INFORMATION_CLASS};
 use windows::Win32::Foundation::{
-    DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BAD_LENGTH,
+    DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, ERROR_BAD_LENGTH,
     ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_IO_INCOMPLETE,
     ERROR_IO_PENDING, ERROR_NOT_ENOUGH_QUOTA, ERROR_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WIN32_ERROR,
+    STATUS_OBJECT_TYPE_MISMATCH, WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileA, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, FILE_TYPE_PIPE, GetFileType,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileA, FileNameInfo, GetFileInformationByHandleEx, GetFileType, ReadFile, WriteFile,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_MODE, FILE_TYPE_PIPE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
-use windows::Win32::System::IO::{GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    CreateNamedPipeA, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE,
+    CreateNamedPipeA, DisconnectNamedPipe, GetNamedPipeInfo, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_SERVER_END, PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE,
 };
 use windows::Win32::System::Threading::{
-    CreateEventA, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE, PROCESS_SYNCHRONIZE,
-    WaitForSingleObject,
+    CreateEventA, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE,
+    PROCESS_SYNCHRONIZE,
 };
-use windows::core::{Error as WinError, PCSTR};
+use windows::Win32::System::IO::{GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED};
 
 pub use super::large_send::{
-    CHECK_EVERY as LARGE_SEND_CHECK_EVERY, TIMED_OUT as LARGE_SEND_TIMED_OUT, large_send_limit,
-    set_large_send_limit,
+    large_send_limit, set_large_send_limit, CHECK_EVERY as LARGE_SEND_CHECK_EVERY,
+    TIMED_OUT as LARGE_SEND_TIMED_OUT,
 };
+pub use super::outbox::let_sends_of_this_thread_wait;
+use super::outbox::{Load, Outbox};
 use super::{
-    CURRENT_PROCESS_HANDLE, OsIpcReceiver, OsIpcSender, WinHandle, dup_handle, large_send,
-    make_pipe_id, make_pipe_name, move_handle_to_process,
+    dup_handle, large_send, make_pipe_id, make_pipe_name, move_handle_to_process, OsIpcReceiver,
+    OsIpcSender, WinHandle, CURRENT_PROCESS_HANDLE,
 };
 
 /// What stands for a handle while it is in a message.
@@ -202,6 +204,58 @@ struct Account {
     /// Set when the child has ended and what was left has been closed. From then on nothing is
     /// deposited for the child. Only read and written with the lock on the table.
     closed: AtomicBool,
+    /// What waits to be written for the child (see `outbox`).
+    load: Arc<Mutex<Load>>,
+    /// The queues of the channels that the child reads, by the name of the pipe: each sending
+    /// end that came apart, in a message of its own, is a handle and an `End` of its own.
+    outboxes: Mutex<HashMap<Vec<u16>, Weak<Outbox>>>,
+}
+
+impl Account {
+    fn outbox_of(&self, channel: &WinHandle) -> Arc<Outbox> {
+        let Some(name) = name_of(channel) else {
+            return Arc::default();
+        };
+        let mut outboxes = self
+            .outboxes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(outbox) = outboxes.get(&name).and_then(Weak::upgrade) {
+            return outbox;
+        }
+        // Now and then: what nothing uses any more goes.
+        if outboxes.len().is_power_of_two() {
+            outboxes.retain(|_, outbox| outbox.strong_count() != 0);
+        }
+        let outbox = Arc::default();
+        outboxes.insert(name, Arc::downgrade(&outbox));
+        outbox
+    }
+}
+
+/// The name of the pipe that `handle` is an end of. Both ends have the same one. Only asked
+/// about an end of a channel, which is opened for overlapped use: the question does not wait.
+fn name_of(handle: &WinHandle) -> Option<Vec<u16>> {
+    // A `FILE_NAME_INFO`: the length of the name in bytes, then the name.
+    let mut info = [0u32; 140];
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw(),
+            FileNameInfo,
+            info.as_mut_ptr().cast(),
+            mem::size_of_val(&info) as u32,
+        )
+    }
+    .ok()?;
+    let units = info[0] as usize / 2;
+    let name = info[1..].iter().flat_map(|&pair| {
+        let bytes = pair.to_ne_bytes();
+        [
+            u16::from_ne_bytes([bytes[0], bytes[1]]),
+            u16::from_ne_bytes([bytes[2], bytes[3]]),
+        ]
+    });
+    Some(name.take(units).collect())
 }
 
 #[derive(Debug, Default)]
@@ -276,9 +330,9 @@ fn take_places_to_child(
     let mut waiting = account.to_child();
     let handles = waiting.handles.saturating_add(shared_bytes.len());
     let bytes = waiting.shared_bytes.saturating_add(of_the_message);
-    let too_much_memory = of_the_message != 0 &&
-        waiting.shared_bytes != 0 &&
-        bytes > MOST_SHARED_IN_TRANSIT_TO_A_CHILD;
+    let too_much_memory = of_the_message != 0
+        && waiting.shared_bytes != 0
+        && bytes > MOST_SHARED_IN_TRANSIT_TO_A_CHILD;
     if handles > MOST_IN_TRANSIT_TO_A_CHILD || too_much_memory {
         return Err(error(
             ERROR_NOT_ENOUGH_QUOTA,
@@ -314,13 +368,28 @@ pub(super) struct End {
     reader: Arc<OnceLock<Arc<Account>>>,
     /// Whether this is the receiving end, which takes the messages with it when it moves.
     receiving: bool,
+    /// The queue of what the first process sends through this end and its copies, found at
+    /// the first such send. It is one for the channel (see `Account::outboxes`).
+    outbox: Arc<OnceLock<Arc<Outbox>>>,
 }
 
 impl End {
+    /// Where `send` puts a message instead of writing it: in a first process, if a child
+    /// reads the channel.
+    pub(super) fn write_later(
+        &self,
+        channel: &WinHandle,
+    ) -> Option<(Arc<Outbox>, Arc<Mutex<Load>>)> {
+        let child = self.reader.get().filter(|_| !is_child())?;
+        let outbox = self.outbox.get_or_init(|| child.outbox_of(channel));
+        Some((Arc::clone(outbox), Arc::clone(&child.load)))
+    }
+
     fn given_by(child: &Arc<Account>) -> End {
         End {
             reader: Arc::new(OnceLock::from(Arc::clone(child))),
             receiving: false,
+            outbox: Arc::default(),
         }
     }
 
@@ -337,10 +406,12 @@ pub(super) fn know_both_ends(sending: &mut WinHandle, receiving: &mut WinHandle)
     sending.end = Some(End {
         reader: Arc::clone(&reader),
         receiving: false,
+        outbox: Arc::default(),
     });
     receiving.end = Some(End {
         reader,
         receiving: true,
+        outbox: Arc::default(),
     });
 }
 
@@ -456,11 +527,23 @@ fn is_plausible_handle(number: u64) -> bool {
     number != 0 && number <= i32::MAX as u64
 }
 
-/// Whether `handle` is a pipe on which `ReadFile` with an `OVERLAPPED` returns at once.
+/// Look at what a child has handed over, before the first process uses or keeps it. A file
+/// object must be an end of a channel as this library makes them: a pipe of bytes, opened for
+/// overlapped reads and writes, the server's end if the child calls it a receiving end and the
+/// client's end if not. Another kind of object (shared memory) is taken as it is, but not as a
+/// receiving end.
+///
+/// Returns whether it is an end of a channel, or an error if the handle is refused.
 ///
 /// On a synchronous file object this waits for a read or write that is under way on it, so it
-/// is only asked about what a child calls a receiving end, on the thread that serves that child.
-fn is_overlapped_pipe(handle: &WinHandle) -> bool {
+/// is only called on the thread that serves the child.
+fn take_in(handle: &WinHandle, receiving: bool) -> Result<bool, WinError> {
+    let refused = || {
+        error(
+            ERROR_INVALID_HANDLE,
+            "not an end of a channel of this library",
+        )
+    };
     let mut status = IO_STATUS_BLOCK::default();
     let mut mode = 0u32;
     let asked = unsafe {
@@ -472,10 +555,21 @@ fn is_overlapped_pipe(handle: &WinHandle) -> bool {
             FILE_MODE_INFORMATION,
         )
     };
-    // The kind is asked last: on a synchronous object that question waits too.
-    asked.is_ok() &&
-        mode & SYNCHRONOUS_MODES == 0 &&
-        unsafe { GetFileType(handle.as_raw()) } == FILE_TYPE_PIPE
+    if asked == STATUS_OBJECT_TYPE_MISMATCH && !receiving {
+        return Ok(false);
+    }
+    // The pipe is asked last: on a synchronous object that question waits too.
+    if asked.is_err() || mode & SYNCHRONOUS_MODES != 0 {
+        return Err(refused());
+    }
+    let mut flags = NAMED_PIPE_MODE(0);
+    unsafe { GetNamedPipeInfo(handle.as_raw(), Some(&mut flags), None, None, None) }
+        .map_err(|_| refused())?;
+    let server = flags.0 & PIPE_SERVER_END.0 != 0;
+    if flags.0 & PIPE_TYPE_MESSAGE.0 != 0 || server != receiving {
+        return Err(refused());
+    }
+    Ok(true)
 }
 
 /// Hand over the handles of a message that is about to be sent, and get one ticket for each, in
@@ -808,7 +902,7 @@ impl ChildLink {
                 FILE_SHARE_MODE(0),
                 None,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_FLAG_OVERLAPPED,
                 None,
             )
         }?;
@@ -968,10 +1062,10 @@ fn answer_request(request: &[u8], process: &WinHandle, account: &Arc<Account>) -
             })
         },
         OP_CHANNELS
-            if items.len() == count &&
-                items.iter().all(|&kind| {
-                    kind == CHANNEL_PLAIN || kind == CHANNEL_FOR_A_LARGE_MESSAGE
-                }) =>
+            if items.len() == count
+                && items
+                    .iter()
+                    .all(|&kind| kind == CHANNEL_PLAIN || kind == CHANNEL_FOR_A_LARGE_MESSAGE) =>
         {
             channels_for_child(items, process).map(|numbers| {
                 numbers
@@ -1008,7 +1102,6 @@ fn deposit_for_child(
 ) -> Result<Vec<Ticket>, WinError> {
     // Before anything is copied, so that a refused deposit costs the first process nothing.
     let places = take_places(account, numbers.len())?;
-    let given_by_the_child = End::given_by(account);
     let mut handles = Vec::with_capacity(numbers.len());
     for &number in numbers {
         if number == NO_HANDLE {
@@ -1033,11 +1126,10 @@ fn deposit_for_child(
             )
         }?;
         let mut copy = WinHandle::new(copy);
-        // Set at once: from here on a `?` drops it.
-        copy.close_can_wait = true;
-        copy.end = Some(given_by_the_child.clone());
-        // Here, on the child's own thread and without the lock on the table.
-        copy.overlapped = receiving && is_overlapped_pipe(&copy);
+        copy.end = Some(End::given_by(account));
+        // Here, on the child's own thread and without the lock on the table: what is refused
+        // is also closed here, and a wait in either holds up only this child.
+        copy.overlapped = take_in(&copy, receiving)?;
         handles.push(copy);
     }
     let deposited = handles
