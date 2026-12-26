@@ -120,3 +120,34 @@ fn a_receive_returns_from_writes_of_nothing_without_a_pause() {
     writer.join().unwrap();
     assert!(started.elapsed() < SOON);
 }
+
+#[test]
+fn a_receiver_says_whether_a_message_has_begun() {
+    let short = Duration::from_millis(50);
+    for large in [false, true] {
+        let (sender, receiver) = channel().unwrap();
+        assert!(!receiver.has_begun_message());
+        // A read is left in flight, with nothing in it.
+        assert!(receiver.try_recv_timeout(short).is_err());
+        assert!(!receiver.has_begun_message(), "large: {large}");
+        let rest = if large {
+            begin(&sender, MESSAGE)
+        } else {
+            let mut header = (MESSAGE as u32).to_ne_bytes().to_vec();
+            header.extend_from_slice(&0u32.to_ne_bytes());
+            assert!(write(&sender, &header));
+            sender.clone()
+        };
+        // Twice: the second time what has arrived is behind a read in flight.
+        for _ in 0..2 {
+            assert!(matches!(
+                receiver.try_recv_timeout(short),
+                Err(WinIpcError::NoData)
+            ));
+            assert!(receiver.has_begun_message(), "large: {large}");
+        }
+        assert!(write(&rest, &[0; MESSAGE]));
+        assert_eq!(receiver.recv().unwrap().data.len(), MESSAGE);
+        assert!(!receiver.has_begun_message(), "large: {large}");
+    }
+}

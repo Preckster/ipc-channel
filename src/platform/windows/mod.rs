@@ -1064,6 +1064,18 @@ impl MessageReader {
         }
     }
 
+    /// Whether part of a message has arrived and not all of it. For a reader in no set, after
+    /// a receive that returned `NoData`: no whole message waits in the buffer then.
+    fn has_begun_message(&self) -> bool {
+        // With a read in flight, what had arrived before it is in the buffer of that read. Only
+        // its length is looked at, which the kernel does not write.
+        let buffered = match &self.r#async {
+            Some(read) => unsafe { read.alias() }.buf.len(),
+            None => self.read_buf.len(),
+        };
+        self.large.is_some() || buffered > 0
+    }
+
     /// The next message in the buffer. The data of a large one is left in its pipe.
     fn take_message(&mut self) -> Result<Option<Taken>, WinIpcError> {
         if let Some(large) = self.large.take() {
@@ -1493,6 +1505,11 @@ impl OsIpcReceiver {
     pub fn try_recv_timeout(&self, duration: Duration) -> Result<IpcMessage, WinIpcError> {
         win32_trace!("try_recv_timeout");
         self.receive_message(BlockingMode::Timeout(duration))
+    }
+
+    /// See `IpcReceiver::has_begun_message`.
+    pub fn has_begun_message(&self) -> bool {
+        self.reader.borrow().has_begun_message()
     }
 
     /// Do a pipe connect.
