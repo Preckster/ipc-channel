@@ -20,7 +20,7 @@ use crate::platform::{
 };
 use crate::{IpcError, TryRecvError, TrySelectError};
 
-use serde_core::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+use serde_core::{de::Error, ser, Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::RefCell;
 use std::cmp::min;
 use std::fmt::{self, Debug, Formatter};
@@ -732,12 +732,15 @@ impl Serialize for IpcSharedMemory {
         S: Serializer,
     {
         if let Some(os_shared_memory) = &self.os_shared_memory {
+            // The message gets its own copy, which needs a descriptor: without one, the
+            // message is not sent, and `send` returns an error.
+            let region = os_shared_memory.try_clone().map_err(ser::Error::custom)?;
             let index = OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION.with(
                 |os_ipc_shared_memory_regions_for_serialization| {
                     let mut os_ipc_shared_memory_regions_for_serialization =
                         os_ipc_shared_memory_regions_for_serialization.borrow_mut();
                     let index = os_ipc_shared_memory_regions_for_serialization.len();
-                    os_ipc_shared_memory_regions_for_serialization.push(os_shared_memory.clone());
+                    os_ipc_shared_memory_regions_for_serialization.push(region);
                     index
                 },
             );
@@ -757,7 +760,39 @@ impl IpcSharedMemory {
         }
     }
 
-    /// Create shared memory initialized with the bytes provided.
+    /// As [`Clone::clone`], with an error where that panics: when no descriptor or mapping
+    /// can be made.
+    pub fn try_clone(&self) -> io::Result<IpcSharedMemory> {
+        Ok(IpcSharedMemory {
+            os_shared_memory: self
+                .os_shared_memory
+                .as_ref()
+                .map(OsIpcSharedMemory::try_clone)
+                .transpose()?,
+        })
+    }
+
+    /// As [`IpcSharedMemory::from_bytes`], with an error where that panics.
+    pub fn try_from_bytes(bytes: &[u8]) -> io::Result<IpcSharedMemory> {
+        if bytes.is_empty() {
+            return Ok(IpcSharedMemory::empty());
+        }
+        Ok(IpcSharedMemory {
+            os_shared_memory: Some(OsIpcSharedMemory::try_from_bytes(bytes)?),
+        })
+    }
+
+    /// As [`IpcSharedMemory::from_byte`], with an error where that panics.
+    pub fn try_from_byte(byte: u8, length: usize) -> io::Result<IpcSharedMemory> {
+        if length == 0 {
+            return Ok(IpcSharedMemory::empty());
+        }
+        Ok(IpcSharedMemory {
+            os_shared_memory: Some(OsIpcSharedMemory::try_from_byte(byte, length)?),
+        })
+    }
+
+    /// Create shared memory initialized with the bytes provided. Panics if it cannot be made.
     pub fn from_bytes(bytes: &[u8]) -> IpcSharedMemory {
         if bytes.is_empty() {
             IpcSharedMemory::empty()

@@ -2375,8 +2375,9 @@ impl Drop for OsIpcSharedMemory {
 }
 
 impl Clone for OsIpcSharedMemory {
+    /// Panics where [`OsIpcSharedMemory::try_clone`] returns an error.
     fn clone(&self) -> OsIpcSharedMemory {
-        OsIpcSharedMemory::from_handle(dup_handle(&self.handle).unwrap(), self.length).unwrap()
+        self.try_clone().expect("copying shared memory")
     }
 }
 
@@ -2483,24 +2484,38 @@ impl OsIpcSharedMemory {
         }
     }
 
+    /// Panics where [`OsIpcSharedMemory::try_from_byte`] returns an error.
     pub fn from_byte(byte: u8, length: usize) -> OsIpcSharedMemory {
+        Self::try_from_byte(byte, length).expect("making shared memory")
+    }
+
+    /// Panics where [`OsIpcSharedMemory::try_from_bytes`] returns an error.
+    pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
+        Self::try_from_bytes(bytes).expect("making shared memory")
+    }
+
+    /// A second handle and view of the region; an error if either cannot be made.
+    pub fn try_clone(&self) -> io::Result<OsIpcSharedMemory> {
+        let handle = dup_handle(&self.handle)?;
+        Ok(OsIpcSharedMemory::from_handle(handle, self.length)?)
+    }
+
+    pub fn try_from_byte(byte: u8, length: usize) -> io::Result<OsIpcSharedMemory> {
+        let mem = OsIpcSharedMemory::new(length)?;
         unsafe {
-            // panic if we can't create it
-            let mem = OsIpcSharedMemory::new(length).unwrap();
             for element in slice::from_raw_parts_mut(mem.view_handle.Value as _, mem.length) {
                 *element = byte;
             }
-            mem
         }
+        Ok(mem)
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
+    pub fn try_from_bytes(bytes: &[u8]) -> io::Result<OsIpcSharedMemory> {
+        let mem = OsIpcSharedMemory::new(bytes.len())?;
         unsafe {
-            // panic if we can't create it
-            let mem = OsIpcSharedMemory::new(bytes.len()).unwrap();
             ptr::copy_nonoverlapping(bytes.as_ptr(), mem.view_handle.Value as _, bytes.len());
-            mem
         }
+        Ok(mem)
     }
 }
 

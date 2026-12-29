@@ -458,6 +458,19 @@ impl OsIpcSharedMemory {
         }
     }
 
+    /// Nothing here needs a descriptor: never an error.
+    pub fn try_clone(&self) -> std::io::Result<OsIpcSharedMemory> {
+        Ok(self.clone())
+    }
+
+    pub fn try_from_byte(byte: u8, length: usize) -> std::io::Result<OsIpcSharedMemory> {
+        Ok(Self::from_byte(byte, length))
+    }
+
+    pub fn try_from_bytes(bytes: &[u8]) -> std::io::Result<OsIpcSharedMemory> {
+        Ok(Self::from_bytes(bytes))
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
         let mut v = Arc::new(bytes.to_vec());
         OsIpcSharedMemory {

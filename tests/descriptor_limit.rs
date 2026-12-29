@@ -220,3 +220,37 @@ fn named_and_not_sent() {
         Err(IpcError::SerializationError(error)) if !error.is_receivers_fault()
     ));
 }
+
+#[test]
+fn a_region_that_cannot_be_made_or_copied_is_an_error() {
+    alone_and_in_time(region_not_made);
+}
+
+fn region_not_made() {
+    let (sender, receiver) = ipc::channel::<IpcSharedMemory>().unwrap();
+    let region = IpcSharedMemory::from_bytes(b"region");
+    let held = IpcSharedMemory::from_bytes(b"held");
+
+    let open = descriptors();
+    with_room_for(0, || {
+        assert!(region.try_clone().is_err());
+        assert!(IpcSharedMemory::try_from_bytes(b"bytes").is_err());
+        assert!(IpcSharedMemory::try_from_byte(1, 8).is_err());
+        // Nothing to make for an empty one.
+        assert!(IpcSharedMemory::try_from_bytes(&[]).unwrap().is_empty());
+        // `send` copies the region: an error too.
+        assert!(sender.send(held).is_err());
+    });
+    // The refused message was dropped, and its region closed with it.
+    assert_eq!(descriptors(), open - 1);
+    let open = descriptors();
+
+    // A length that no mapping has room for: the file that was made is closed again.
+    assert!(IpcSharedMemory::try_from_byte(1, 1 << 62).is_err());
+    assert_eq!(descriptors(), open);
+
+    // All works again, on the same channel.
+    let copy = region.try_clone().unwrap();
+    sender.send(copy).unwrap();
+    assert_eq!(&*receiver.recv().unwrap(), b"region");
+}
