@@ -259,10 +259,11 @@ impl OsIpcSender {
 
     /// How much of what was written into this channel its receiver has not taken: the
     /// kernel's figure (`SIOCOUTQ`), which counts the memory that the unread writes take and
-    /// so is larger than their bytes. 0 exactly when all of it has been read, or nobody is
+    /// so is larger than their bytes. 0 when nothing that is counted is unread, or nobody is
     /// left to read it; looking at a message without taking it (`MSG_PEEK`) changes nothing.
     /// The figure is for the socket, so it includes what other holders of a sending end of it
-    /// wrote. Of a message larger than one fragment only the first fragment is counted.
+    /// wrote. Of a message larger than one fragment only the first fragment is counted, so 0
+    /// does not say that the whole of such a message was read.
     #[cfg(target_os = "linux")]
     pub fn unread_bytes(&self) -> io::Result<usize> {
         let mut bytes: c_int = 0;
