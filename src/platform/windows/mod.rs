@@ -2420,9 +2420,14 @@ impl OsIpcSharedMemory {
 }
 
 impl OsIpcSharedMemory {
-    fn new(length: usize) -> Result<OsIpcSharedMemory, WinError> {
+    fn new(length: usize) -> io::Result<OsIpcSharedMemory> {
+        if length >= u32::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared memory is limited to less than 4 GiB",
+            ));
+        }
         unsafe {
-            assert!(length < u32::MAX as usize);
             let (lhigh, llow) = (length.checked_shr(32).unwrap_or(0) as u32, length as u32);
             let handle = CreateFileMappingA(
                 INVALID_HANDLE_VALUE,
@@ -2433,7 +2438,10 @@ impl OsIpcSharedMemory {
                 None,
             )?;
 
-            OsIpcSharedMemory::from_handle(WinHandle::new(handle), length)
+            Ok(OsIpcSharedMemory::from_handle(
+                WinHandle::new(handle),
+                length,
+            )?)
         }
     }
 
