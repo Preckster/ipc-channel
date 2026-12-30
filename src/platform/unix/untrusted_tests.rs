@@ -623,3 +623,30 @@ fn control_data_that_is_not_descriptors_is_not_taken_for_them() {
     assert_eq!(&message.os_ipc_shared_memory_regions[0][..], b"region");
     assert_eq!(descriptors_of_this_process(), 0);
 }
+
+/// A packet with no bytes reads as the end of the channel. What came with it is closed: a pipe
+/// whose writing end only the packet still holds ends. `before` empty packets with nothing in
+/// them go first, so that the read that finds the descriptors is the first or the second one.
+#[test]
+fn what_comes_with_an_empty_packet_is_closed() {
+    for before in [0, 1] {
+        let (sender, receiver) = channel().unwrap();
+        let mut ends = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0,
+            "{}",
+            UnixError::last()
+        );
+        let [read, write] = ends.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        for _ in 0..before {
+            send_packet(&sender, &[], &[]);
+        }
+        send_packet(&sender, &[], &[write.as_raw_fd(); 3]);
+        drop(write);
+        assert!(matches!(receiver.recv(), Err(UnixError::ChannelClosed)));
+        let mut byte = 0u8;
+        let got = unsafe { libc::read(read.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
+        assert_eq!(got, 0, "{before} before: a copy of the writing end is still open");
+    }
+}

@@ -1429,6 +1429,25 @@ impl UnixCmsg {
         })
     }
 
+    /// Close the descriptors in the control data of the last read, for a packet that is not
+    /// taken as a message: nobody else learns of them.
+    unsafe fn close_descriptors(&self) {
+        let mut control = CMSG_FIRSTHDR(&self.msghdr);
+        while !control.is_null() {
+            if (*control).cmsg_level == SOL_SOCKET
+                && ((*control).cmsg_type == libc::SCM_RIGHTS || (*control).cmsg_type == SCM_PIDFD)
+            {
+                let fds = CMSG_DATA(control) as *const c_int;
+                let count = ((*control).cmsg_len as usize - CMSG_LEN(0) as usize)
+                    / mem::size_of::<c_int>();
+                for index in 0..count {
+                    libc::close(fds.add(index).read_unaligned());
+                }
+            }
+            control = CMSG_NXTHDR(&self.msghdr, control);
+        }
+    }
+
     unsafe fn recv(&mut self, fd: c_int, blocking_mode: BlockingMode) -> Result<usize, UnixError> {
         match blocking_mode {
             BlockingMode::Nonblocking => {},
@@ -1488,7 +1507,8 @@ impl UnixCmsg {
 
             match result.cmp(&0) {
                 cmp::Ordering::Equal if ended || self.msghdr.msg_controllen != 0 => {
-                    return Err(UnixError::ChannelClosed)
+                    self.close_descriptors();
+                    return Err(UnixError::ChannelClosed);
                 },
                 cmp::Ordering::Equal => {
                     ended = true;
