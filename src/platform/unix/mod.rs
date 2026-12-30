@@ -1476,13 +1476,15 @@ impl UnixCmsg {
 
         // Linux can report the end of a `SOCK_SEQPACKET` channel while messages wait in it:
         // it finds the queue empty, and only then whether the sender is gone, which may have
-        // sent and closed in between. So an end counts when a second read reports it too: all
-        // that was sent is in the queue by then. An empty packet with descriptors, which this
-        // library never sends, is taken as the end at once.
+        // sent and closed in between. So an end counts when a second read finds nothing either:
+        // all that was sent is in the queue by then. That read never waits: an empty packet,
+        // which this library never sends, also reads as an end, and its sender may still be
+        // there. One with descriptors is taken as the end at once.
         let room = self.msghdr.msg_controllen;
         let mut ended = false;
         loop {
-            let result = recvmsg(fd, &mut self.msghdr, flags);
+            let now = if ended { libc::MSG_DONTWAIT } else { 0 };
+            let result = recvmsg(fd, &mut self.msghdr, flags | now);
 
             match result.cmp(&0) {
                 cmp::Ordering::Equal if ended || self.msghdr.msg_controllen != 0 => {
@@ -1495,6 +1497,7 @@ impl UnixCmsg {
                 cmp::Ordering::Less => match UnixError::last() {
                     // A signal came before any message did, and nothing was taken: read again.
                     UnixError::Errno(libc::EINTR) => {},
+                    UnixError::Errno(EAGAIN) if ended => return Err(UnixError::ChannelClosed),
                     error => return Err(error),
                 },
                 cmp::Ordering::Greater => return Ok(result as usize),

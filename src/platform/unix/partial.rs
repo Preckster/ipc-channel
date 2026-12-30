@@ -96,7 +96,8 @@ impl Partial {
                 return Step::NoRoom;
             }
         }
-        // As in `UnixCmsg::recv`: an end counts when a second read reports it too.
+        // As in `UnixCmsg::recv`: an end counts when a second read, which never waits, finds
+        // nothing either.
         let mut ended = false;
         loop {
             // SAFETY: the buffer has room for `want` bytes after `len`, checked above, and
@@ -106,7 +107,7 @@ impl Partial {
                     self.dedicated.fd.get(),
                     self.buffer.as_mut_ptr().add(len) as *mut c_void,
                     want,
-                    flags,
+                    if ended { flags | libc::MSG_DONTWAIT } else { flags },
                 )
             };
             match result.cmp(&0) {
@@ -127,6 +128,7 @@ impl Partial {
                     let error = io::Error::last_os_error();
                     match error.kind() {
                         io::ErrorKind::Interrupted => {},
+                        io::ErrorKind::WouldBlock if ended => return Step::Broken,
                         io::ErrorKind::WouldBlock => return Step::Empty,
                         // The socket is the sender's choice, and so is the error: not
                         // even "no room" says anything of this process.
