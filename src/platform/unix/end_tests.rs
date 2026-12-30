@@ -33,7 +33,7 @@ fn all_arrive(rounds: u32, messages: u32, length: usize) {
         loop {
             match receiver.try_recv() {
                 Ok(message) => {
-                    assert_eq!(message.data.len(), length, "round {round}: a message is cut");
+                    assert_eq!(message.data.len(), length, "round {round}: cut");
                     read += 1;
                 },
                 Err(UnixError::Errno(code)) if code == EWOULDBLOCK => {},
@@ -41,7 +41,7 @@ fn all_arrive(rounds: u32, messages: u32, length: usize) {
                 Err(error) => panic!("round {round}: {error}"),
             }
         }
-        assert_eq!(read, messages, "round {round}: the end came before all messages");
+        assert_eq!(read, messages, "round {round}: ended early");
     }
     drop(to_writer);
     writer.join().unwrap();
@@ -52,7 +52,37 @@ fn no_message_is_lost_at_the_end_of_a_channel() {
     all_arrive(500_000, 4, 16);
 }
 
+/// A set reads the rest of a large message without waiting, as soon as it has the first
+/// fragment: the sender may then just be sending the last one, before it closes its channel.
 #[test]
 fn no_fragment_is_lost_at_the_end_of_its_channel() {
-    all_arrive(20_000, 1, OsIpcSender::get_max_fragment_size() + 1);
+    let length = OsIpcSender::get_max_fragment_size() + 1;
+    let (to_writer, senders) = mpsc::channel::<OsIpcSender>();
+    let writer = thread::spawn(move || {
+        let data = vec![7; length];
+        for sender in senders {
+            sender.send(&data, Vec::new(), Vec::new()).unwrap();
+        }
+    });
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    for round in 0..100_000 {
+        let (sender, receiver) = channel().unwrap();
+        set.add(receiver).unwrap();
+        to_writer.send(sender).unwrap();
+        let (mut read, mut ended) = (0, false);
+        while !ended {
+            for result in set.select().unwrap() {
+                match result {
+                    OsIpcSelectionResult::DataReceived(_, message) => {
+                        assert_eq!(message.data.len(), length, "round {round}: cut");
+                        read += 1;
+                    },
+                    OsIpcSelectionResult::ChannelClosed(_) => ended = true,
+                }
+            }
+        }
+        assert_eq!(read, 1, "round {round}: ended early");
+    }
+    drop(to_writer);
+    writer.join().unwrap();
 }

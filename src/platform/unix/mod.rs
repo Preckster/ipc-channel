@@ -45,9 +45,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::{Builder, TempDir};
 use thiserror::Error;
 
-mod partial;
 #[cfg(all(test, target_os = "linux"))]
 mod end_tests;
+mod partial;
 #[cfg(all(test, target_os = "linux"))]
 mod partial_tests;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
