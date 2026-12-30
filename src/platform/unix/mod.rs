@@ -45,6 +45,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::{Builder, TempDir};
 use thiserror::Error;
 
+#[cfg(all(test, target_os = "linux"))]
+mod end_tests;
 mod partial;
 #[cfg(all(test, target_os = "linux"))]
 mod partial_tests;
@@ -1472,14 +1474,30 @@ impl UnixCmsg {
             },
         };
 
+        // Linux can report the end of a `SOCK_SEQPACKET` channel while messages wait in it:
+        // it finds the queue empty, and only then whether the sender is gone, which may have
+        // sent and closed in between. So an end counts when a second read finds nothing either:
+        // all that was sent is in the queue by then. That read never waits: an empty packet,
+        // which this library never sends, also reads as an end, and its sender may still be
+        // there. One with descriptors is taken as the end at once.
+        let room = self.msghdr.msg_controllen;
+        let mut ended = false;
         loop {
-            let result = recvmsg(fd, &mut self.msghdr, flags);
+            let now = if ended { libc::MSG_DONTWAIT } else { 0 };
+            let result = recvmsg(fd, &mut self.msghdr, flags | now);
 
             match result.cmp(&0) {
-                cmp::Ordering::Equal => return Err(UnixError::ChannelClosed),
+                cmp::Ordering::Equal if ended || self.msghdr.msg_controllen != 0 => {
+                    return Err(UnixError::ChannelClosed)
+                },
+                cmp::Ordering::Equal => {
+                    ended = true;
+                    self.msghdr.msg_controllen = room;
+                },
                 cmp::Ordering::Less => match UnixError::last() {
                     // A signal came before any message did, and nothing was taken: read again.
                     UnixError::Errno(libc::EINTR) => {},
+                    UnixError::Errno(EAGAIN) if ended => return Err(UnixError::ChannelClosed),
                     error => return Err(error),
                 },
                 cmp::Ordering::Greater => return Ok(result as usize),
