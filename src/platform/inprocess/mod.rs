@@ -130,6 +130,11 @@ impl OsIpcSender {
         OsIpcSender { sender }
     }
 
+    /// Only Linux tells a sender how much is unread.
+    pub fn unread_bytes(&self) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     pub fn connect(name: String) -> Result<OsIpcSender, ChannelError> {
         let record = ONE_SHOT_SERVERS.lock().unwrap().get(&name).unwrap().clone();
         record.connect();

@@ -55,6 +55,8 @@ mod signal_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod turn_tests;
 #[cfg(all(test, target_os = "linux"))]
+mod unread_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod untrusted_tests;
 
 use self::partial::{Partial, Unfinished};
@@ -253,6 +255,29 @@ impl OsIpcSender {
         OsIpcSender {
             fd: Arc::new(SharedFileDescriptor(fd)),
         }
+    }
+
+    /// How much of what was written into this channel its receiver has not taken: the
+    /// kernel's figure (`SIOCOUTQ`), which counts the memory that the unread writes take and
+    /// so is larger than their bytes. 0 when nothing that is counted is unread, or nobody is
+    /// left to read it; looking at a message without taking it (`MSG_PEEK`) changes nothing.
+    /// The figure is for the socket, so it includes what other holders of a sending end of it
+    /// wrote. Of a message larger than one fragment only the first fragment is counted, so 0
+    /// does not say that the whole of such a message was read.
+    #[cfg(target_os = "linux")]
+    pub fn unread_bytes(&self) -> io::Result<usize> {
+        let mut bytes: c_int = 0;
+        // `SIOCOUTQ` has the number of `TIOCOUTQ`.
+        if unsafe { libc::ioctl(self.fd.0, libc::TIOCOUTQ, &mut bytes) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        usize::try_from(bytes).map_err(io::Error::other)
+    }
+
+    /// Only Linux tells a sender this.
+    #[cfg(not(target_os = "linux"))]
+    pub fn unread_bytes(&self) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// Maximum size of the kernel buffer used for transfers over this channel.

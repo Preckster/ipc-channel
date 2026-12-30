@@ -448,6 +448,11 @@ impl OsIpcSender {
         OsIpcSender { port }
     }
 
+    /// Only Linux tells a sender how much is unread.
+    pub fn unread_bytes(&self) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     pub fn connect(name: String) -> Result<OsIpcSender, MachError> {
         unsafe {
             let mut bootstrap_port = 0;

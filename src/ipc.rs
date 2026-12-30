@@ -363,6 +363,16 @@ where
         })
     }
 
+    /// How much of what was sent into this channel the receiver has not taken: 0 when it has
+    /// read all of it, except for a message that went in fragments, of which only the first
+    /// is counted: 0 then says that the first was read, not the whole message. Linux only,
+    /// `Unsupported` elsewhere. The figure is the kernel's, for the memory that the unread
+    /// messages take, so it is no number of bytes of data: see
+    /// [`OsIpcSender::unread_bytes`].
+    pub fn unread_bytes(&self) -> io::Result<usize> {
+        self.os_sender.unread_bytes()
+    }
+
     /// Send data across the channel to the receiver.
     pub fn send(&self, data: T) -> Result<(), IpcError> {
         let _channels = EmptiedAtEnd(&OS_IPC_CHANNELS_FOR_SERIALIZATION);

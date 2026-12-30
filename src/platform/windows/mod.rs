@@ -1595,6 +1595,11 @@ impl OsIpcSender {
         OsIpcSender::connect_named(&pipe_name)
     }
 
+    /// Only Linux tells a sender how much is unread.
+    pub fn unread_bytes(&self) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     pub fn get_max_fragment_size() -> usize {
         MAX_FRAGMENT_SIZE
     }
