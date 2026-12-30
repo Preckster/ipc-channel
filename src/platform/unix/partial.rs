@@ -96,6 +96,8 @@ impl Partial {
                 return Step::NoRoom;
             }
         }
+        // As in `UnixCmsg::recv`: an end counts when a second read reports it too.
+        let mut ended = false;
         loop {
             // SAFETY: the buffer has room for `want` bytes after `len`, checked above, and
             // the kernel writes no more than it is given; only what it wrote is counted.
@@ -119,7 +121,8 @@ impl Partial {
                 },
                 // The channel is one that the sender made: what is wrong with it, its early end
                 // too, is wrong with this message only.
-                cmp::Ordering::Equal => return Step::Broken,
+                cmp::Ordering::Equal if ended => return Step::Broken,
+                cmp::Ordering::Equal => ended = true,
                 cmp::Ordering::Less => {
                     let error = io::Error::last_os_error();
                     match error.kind() {

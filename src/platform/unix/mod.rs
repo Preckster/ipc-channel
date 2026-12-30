@@ -47,6 +47,8 @@ use thiserror::Error;
 
 mod partial;
 #[cfg(all(test, target_os = "linux"))]
+mod end_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod partial_tests;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod sealed;
@@ -1472,11 +1474,24 @@ impl UnixCmsg {
             },
         };
 
+        // Linux can report the end of a `SOCK_SEQPACKET` channel while messages wait in it:
+        // it finds the queue empty, and only then whether the sender is gone, which may have
+        // sent and closed in between. So an end counts when a second read reports it too: all
+        // that was sent is in the queue by then. An empty packet with descriptors, which this
+        // library never sends, is taken as the end at once.
+        let room = self.msghdr.msg_controllen;
+        let mut ended = false;
         loop {
             let result = recvmsg(fd, &mut self.msghdr, flags);
 
             match result.cmp(&0) {
-                cmp::Ordering::Equal => return Err(UnixError::ChannelClosed),
+                cmp::Ordering::Equal if ended || self.msghdr.msg_controllen != 0 => {
+                    return Err(UnixError::ChannelClosed)
+                },
+                cmp::Ordering::Equal => {
+                    ended = true;
+                    self.msghdr.msg_controllen = room;
+                },
                 cmp::Ordering::Less => match UnixError::last() {
                     // A signal came before any message did, and nothing was taken: read again.
                     UnixError::Errno(libc::EINTR) => {},
