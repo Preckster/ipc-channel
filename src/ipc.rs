@@ -61,6 +61,18 @@ impl<T: 'static> Drop for EmptiedAtEnd<T> {
     }
 }
 
+/// How many channels and regions of shared memory this thread has serialized and
+/// not sent since this was last asked, and lets go of them. A caller that
+/// serializes a value to learn what a message with it would carry asks once
+/// before, to leave out what an earlier serialization left, and once after.
+///
+/// An [IpcReceiver] that was serialized has given up its end, which is closed
+/// here. Not to be called while a value is being serialized.
+pub fn take_serialized_descriptors() -> usize {
+    OS_IPC_CHANNELS_FOR_SERIALIZATION.take().len() +
+        OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION.take().len()
+}
+
 /// Create a connected [IpcSender] and [IpcReceiver] that
 /// transfer messages of a given type provided by type `T`
 /// or inferred by the types of messages sent by the sender.
