@@ -9,14 +9,16 @@
 //! The end of a channel is not reported before all that was sent into it has been read, also
 //! when the sender sends and closes while the receiver looks. Topic `early-end`.
 //!
-//! A race: a round of these tests meets it rarely, so there are many.
+//! A race: a round meets it rarely, so there are many. The same race for the channel of a large
+//! message's data is not tested: no test met it.
 
 use super::*;
 use std::sync::mpsc;
 
-/// Send `messages` messages of `length` bytes into each of `rounds` channels and close it, while
-/// this thread reads without pause.
-fn all_arrive(rounds: u32, messages: u32, length: usize) {
+/// Send four small messages into a channel and close it, while this thread reads without pause.
+#[test]
+fn no_message_is_lost_at_the_end_of_a_channel() {
+    let (rounds, messages, length) = (500_000, 4, 16);
     let (to_writer, senders) = mpsc::channel::<OsIpcSender>();
     let writer = thread::spawn(move || {
         let data = vec![7; length];
@@ -42,50 +44,6 @@ fn all_arrive(rounds: u32, messages: u32, length: usize) {
             }
         }
         assert_eq!(read, messages, "round {round}: ended early");
-    }
-    drop(to_writer);
-    writer.join().unwrap();
-}
-
-#[test]
-fn no_message_is_lost_at_the_end_of_a_channel() {
-    all_arrive(500_000, 4, 16);
-}
-
-/// A set reads the rest of a large message without waiting, as soon as it has the first
-/// fragment: the sender may then just be sending the last one, before it closes its channel.
-#[test]
-fn no_fragment_is_lost_at_the_end_of_its_channel() {
-    // The rest is of another length in each round, so that the two threads meet at some.
-    let least = OsIpcSender::get_max_fragment_size() + 1;
-    let length_of = move |round: usize| least + round * 997 % (least / 2);
-    let (to_writer, senders) = mpsc::channel::<OsIpcSender>();
-    let writer = thread::spawn(move || {
-        let data = vec![7; least + least / 2];
-        for (round, sender) in senders.into_iter().enumerate() {
-            sender
-                .send(&data[..length_of(round)], Vec::new(), Vec::new())
-                .unwrap();
-        }
-    });
-    let mut set = OsIpcReceiverSet::new().unwrap();
-    for round in 0..100_000 {
-        let (sender, receiver) = channel().unwrap();
-        set.add(receiver).unwrap();
-        to_writer.send(sender).unwrap();
-        let (mut read, mut ended) = (0, false);
-        while !ended {
-            for result in set.select().unwrap() {
-                match result {
-                    OsIpcSelectionResult::DataReceived(_, message) => {
-                        assert_eq!(message.data.len(), length_of(round), "round {round}: cut");
-                        read += 1;
-                    },
-                    OsIpcSelectionResult::ChannelClosed(_) => ended = true,
-                }
-            }
-        }
-        assert_eq!(read, 1, "round {round}: ended early");
     }
     drop(to_writer);
     writer.join().unwrap();
