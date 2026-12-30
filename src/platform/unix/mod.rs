@@ -882,7 +882,7 @@ struct BackingStore {
 }
 
 impl BackingStore {
-    pub fn new(length: usize) -> BackingStore {
+    pub fn new(length: usize) -> io::Result<BackingStore> {
         let count = SHM_COUNT.fetch_add(1, Ordering::Relaxed);
         let timestamp = UNIX_EPOCH.elapsed().unwrap();
         let name = CString::new(format!(
@@ -893,8 +893,7 @@ impl BackingStore {
             timestamp.subsec_nanos()
         ))
         .unwrap();
-        let fd = create_shmem(name, length);
-        Self::from_fd(fd)
+        create_shmem(name, length)
     }
 
     pub fn from_fd(fd: c_int) -> BackingStore {
@@ -906,8 +905,9 @@ impl BackingStore {
     }
 
     /// Map `length` bytes of a region that this process made or has mapped before.
-    pub unsafe fn map_file(&self, length: size_t) -> *mut u8 {
-        self.try_map_file(length).expect("mapping shared memory")
+    pub unsafe fn map_file(&self, length: size_t) -> io::Result<*mut u8> {
+        self.try_map_file(length)
+            .ok_or_else(io::Error::last_os_error)
     }
 
     pub unsafe fn try_map_file(&self, length: size_t) -> Option<*mut u8> {
@@ -975,12 +975,9 @@ impl Drop for OsIpcSharedMemory {
 }
 
 impl Clone for OsIpcSharedMemory {
+    /// Panics where [`OsIpcSharedMemory::try_clone`] returns an error.
     fn clone(&self) -> OsIpcSharedMemory {
-        unsafe {
-            let store = BackingStore::from_fd(libc::dup(self.store.fd()));
-            let address = store.map_file(self.length);
-            OsIpcSharedMemory::from_raw_parts(address, self.length, store)
-        }
+        self.try_clone().expect("copying shared memory")
     }
 }
 
@@ -1050,25 +1047,56 @@ impl OsIpcSharedMemory {
         Ok(OsIpcSharedMemory::from_raw_parts(ptr, length, store))
     }
 
+    /// Panics where [`OsIpcSharedMemory::try_from_byte`] returns an error.
     pub fn from_byte(byte: u8, length: usize) -> OsIpcSharedMemory {
+        Self::try_from_byte(byte, length).expect("making shared memory")
+    }
+
+    /// Panics where [`OsIpcSharedMemory::try_from_bytes`] returns an error.
+    pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
+        Self::try_from_bytes(bytes).expect("making shared memory")
+    }
+
+    /// A second descriptor and mapping of the region; an error if either cannot be made.
+    pub fn try_clone(&self) -> io::Result<OsIpcSharedMemory> {
         unsafe {
-            let store = BackingStore::new(length);
-            let address = store.map_file(length);
-            if length != 0 {
-                ptr::write_bytes(address, byte, length);
+            let fd = libc::dup(self.store.fd());
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
             }
-            OsIpcSharedMemory::from_raw_parts(address, length, store)
+            let store = BackingStore::from_fd(fd);
+            let address = store.map_file(self.length)?;
+            Ok(OsIpcSharedMemory::from_raw_parts(
+                address,
+                self.length,
+                store,
+            ))
         }
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
+    pub fn try_from_byte(byte: u8, length: usize) -> io::Result<OsIpcSharedMemory> {
         unsafe {
-            let store = BackingStore::new(bytes.len());
-            let address = store.map_file(bytes.len());
+            let store = BackingStore::new(length)?;
+            let address = store.map_file(length)?;
+            if length != 0 {
+                ptr::write_bytes(address, byte, length);
+            }
+            Ok(OsIpcSharedMemory::from_raw_parts(address, length, store))
+        }
+    }
+
+    pub fn try_from_bytes(bytes: &[u8]) -> io::Result<OsIpcSharedMemory> {
+        unsafe {
+            let store = BackingStore::new(bytes.len())?;
+            let address = store.map_file(bytes.len())?;
             if !bytes.is_empty() {
                 ptr::copy_nonoverlapping(bytes.as_ptr(), address, bytes.len());
             }
-            OsIpcSharedMemory::from_raw_parts(address, bytes.len(), store)
+            Ok(OsIpcSharedMemory::from_raw_parts(
+                address,
+                bytes.len(),
+                store,
+            ))
         }
     }
 }
@@ -1326,17 +1354,23 @@ fn new_msghdr(iovec: &mut [iovec], cmsg_buffer: *mut cmsghdr, cmsg_space: MsgCon
     msghdr
 }
 
-fn create_shmem(name: CString, length: usize) -> c_int {
+fn create_shmem(name: CString, length: usize) -> io::Result<BackingStore> {
     unsafe {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let fd = sealed::create(&name);
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
-        assert!(fd >= 0);
-        assert_eq!(libc::ftruncate(fd, length as off_t), 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Closes the file again if it cannot be given its size.
+        let store = BackingStore::from_fd(fd);
+        if libc::ftruncate(fd, length as off_t) != 0 {
+            return Err(io::Error::last_os_error());
+        }
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        sealed::seal(fd).expect("sealing shared memory");
-        fd
+        sealed::seal(fd)?;
+        Ok(store)
     }
 }
 
