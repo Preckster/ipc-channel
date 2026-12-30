@@ -107,7 +107,11 @@ impl Partial {
                     self.dedicated.fd.get(),
                     self.buffer.as_mut_ptr().add(len) as *mut c_void,
                     want,
-                    if ended { flags | libc::MSG_DONTWAIT } else { flags },
+                    if ended {
+                        flags | libc::MSG_DONTWAIT
+                    } else {
+                        flags
+                    },
                 )
             };
             match result.cmp(&0) {

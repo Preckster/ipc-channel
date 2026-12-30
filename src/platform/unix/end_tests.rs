@@ -56,12 +56,16 @@ fn no_message_is_lost_at_the_end_of_a_channel() {
 /// fragment: the sender may then just be sending the last one, before it closes its channel.
 #[test]
 fn no_fragment_is_lost_at_the_end_of_its_channel() {
-    let length = OsIpcSender::get_max_fragment_size() + 1;
+    // The rest is of another length in each round, so that the two threads meet at some.
+    let least = OsIpcSender::get_max_fragment_size() + 1;
+    let length_of = move |round: usize| least + round * 997 % (least / 2);
     let (to_writer, senders) = mpsc::channel::<OsIpcSender>();
     let writer = thread::spawn(move || {
-        let data = vec![7; length];
-        for sender in senders {
-            sender.send(&data, Vec::new(), Vec::new()).unwrap();
+        let data = vec![7; least + least / 2];
+        for (round, sender) in senders.into_iter().enumerate() {
+            sender
+                .send(&data[..length_of(round)], Vec::new(), Vec::new())
+                .unwrap();
         }
     });
     let mut set = OsIpcReceiverSet::new().unwrap();
@@ -74,7 +78,7 @@ fn no_fragment_is_lost_at_the_end_of_its_channel() {
             for result in set.select().unwrap() {
                 match result {
                     OsIpcSelectionResult::DataReceived(_, message) => {
-                        assert_eq!(message.data.len(), length, "round {round}: cut");
+                        assert_eq!(message.data.len(), length_of(round), "round {round}: cut");
                         read += 1;
                     },
                     OsIpcSelectionResult::ChannelClosed(_) => ended = true,
