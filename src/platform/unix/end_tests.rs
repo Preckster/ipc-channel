@@ -12,8 +12,24 @@
 //! A race: a round meets it rarely, so there are many. The same race for the channel of a large
 //! message's data is not tested: no test met it.
 
-use super::*;
 use std::sync::mpsc;
+
+use super::*;
+
+/// The order of that race, forced: the first read says "ended" and a message waits behind it. An
+/// empty packet, which this library never sends, is read as an end is. This is the answer to one
+/// request, whose channel the sender closes as soon as it has sent.
+#[test]
+fn an_end_does_not_count_while_a_message_waits_behind_it() {
+    let (sender, receiver) = channel().unwrap();
+    // SAFETY: the descriptor is open while `sender` lives, and no byte of the pointer is read.
+    let sent = unsafe { libc::send(sender.fd.0, std::ptr::null(), 0, libc::MSG_NOSIGNAL) };
+    assert_eq!(sent, 0);
+    sender.send(&[7; 16], Vec::new(), Vec::new()).unwrap();
+    drop(sender);
+    assert_eq!(receiver.recv().expect("the answer").data, [7; 16]);
+    assert!(matches!(receiver.recv(), Err(UnixError::ChannelClosed)));
+}
 
 /// Send four small messages into a channel and close it, while this thread reads without pause.
 #[test]
