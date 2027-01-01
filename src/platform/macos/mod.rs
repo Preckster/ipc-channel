@@ -448,6 +448,11 @@ impl OsIpcSender {
         OsIpcSender { port }
     }
 
+    /// Only Linux tells a sender how much is unread.
+    pub fn unread_bytes(&self) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     pub fn connect(name: String) -> Result<OsIpcSender, MachError> {
         unsafe {
             let mut bootstrap_port = 0;
@@ -1044,27 +1049,9 @@ impl Drop for OsIpcSharedMemory {
 }
 
 impl Clone for OsIpcSharedMemory {
+    /// Panics where [`OsIpcSharedMemory::try_clone`] returns an error.
     fn clone(&self) -> OsIpcSharedMemory {
-        let mut address = 0;
-        unsafe {
-            if !self.ptr.is_null() {
-                let err = mach_sys::vm_remap(
-                    mach_task_self(),
-                    &mut address,
-                    self.length,
-                    0,
-                    1,
-                    mach_task_self(),
-                    self.ptr as usize,
-                    0,
-                    &mut 0,
-                    &mut 0,
-                    VM_INHERIT_SHARE,
-                );
-                assert!(err == KERN_SUCCESS);
-            }
-            OsIpcSharedMemory::from_raw_parts(address as *mut u8, self.length)
-        }
+        self.try_clone().expect("copying shared memory")
     }
 }
 
@@ -1124,32 +1111,77 @@ impl OsIpcSharedMemory {
         OsIpcSharedMemory { ptr, length }
     }
 
+    /// Panics where [`OsIpcSharedMemory::try_from_byte`] returns an error.
     pub fn from_byte(byte: u8, length: usize) -> OsIpcSharedMemory {
+        Self::try_from_byte(byte, length).expect("making shared memory")
+    }
+
+    /// Panics where [`OsIpcSharedMemory::try_from_bytes`] returns an error.
+    pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
+        Self::try_from_bytes(bytes).expect("making shared memory")
+    }
+
+    /// A second mapping of the region; an error if it cannot be made.
+    pub fn try_clone(&self) -> io::Result<OsIpcSharedMemory> {
+        let mut address = 0;
         unsafe {
-            let address = allocate_vm_pages(length);
-            for element in slice::from_raw_parts_mut(address, length) {
-                *element = byte;
+            if !self.ptr.is_null() {
+                let err = mach_sys::vm_remap(
+                    mach_task_self(),
+                    &mut address,
+                    self.length,
+                    0,
+                    1,
+                    mach_task_self(),
+                    self.ptr as usize,
+                    0,
+                    &mut 0,
+                    &mut 0,
+                    VM_INHERIT_SHARE,
+                );
+                if err != KERN_SUCCESS {
+                    return Err(io::Error::other(format!("`vm_remap()` failed: {err}")));
+                }
             }
-            OsIpcSharedMemory::from_raw_parts(address, length)
+            Ok(OsIpcSharedMemory::from_raw_parts(
+                address as *mut u8,
+                self.length,
+            ))
         }
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
+    pub fn try_from_byte(byte: u8, length: usize) -> io::Result<OsIpcSharedMemory> {
         unsafe {
-            let address = allocate_vm_pages(bytes.len());
+            let address = try_allocate_vm_pages(length)?;
+            for element in slice::from_raw_parts_mut(address, length) {
+                *element = byte;
+            }
+            Ok(OsIpcSharedMemory::from_raw_parts(address, length))
+        }
+    }
+
+    pub fn try_from_bytes(bytes: &[u8]) -> io::Result<OsIpcSharedMemory> {
+        unsafe {
+            let address = try_allocate_vm_pages(bytes.len())?;
             ptr::copy_nonoverlapping(bytes.as_ptr(), address, bytes.len());
-            OsIpcSharedMemory::from_raw_parts(address, bytes.len())
+            Ok(OsIpcSharedMemory::from_raw_parts(address, bytes.len()))
         }
     }
 }
 
 unsafe fn allocate_vm_pages(length: usize) -> *mut u8 {
+    try_allocate_vm_pages(length).unwrap_or_else(|error| panic!("{error}"))
+}
+
+unsafe fn try_allocate_vm_pages(length: usize) -> io::Result<*mut u8> {
     let mut address = 0;
     let result = mach_sys::vm_allocate(mach_task_self(), &mut address, length, 1);
     if result != KERN_SUCCESS {
-        panic!("`vm_allocate()` failed: {}", result);
+        return Err(io::Error::other(format!(
+            "`vm_allocate()` failed: {result}"
+        )));
     }
-    address as *mut u8
+    Ok(address as *mut u8)
 }
 
 unsafe fn setup_receive_buffer(buffer: &mut [u8], port_name: mach_port_t) {

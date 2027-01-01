@@ -20,7 +20,7 @@ use crate::platform::{
 };
 use crate::{IpcError, TryRecvError, TrySelectError};
 
-use serde_core::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+use serde_core::{de::Error, ser, Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::RefCell;
 use std::cmp::min;
 use std::fmt::{self, Debug, Formatter};
@@ -59,6 +59,18 @@ impl<T: 'static> Drop for EmptiedAtEnd<T> {
         // destructor then panics, and a second panic here would end the process.
         let _ = self.0.try_with(RefCell::take);
     }
+}
+
+/// How many channels and regions of shared memory this thread has serialized and
+/// not sent since this was last asked, and lets go of them. A caller that
+/// serializes a value to learn what a message with it would carry asks once
+/// before, to leave out what an earlier serialization left, and once after.
+///
+/// An [IpcReceiver] that was serialized has given up its end, which is closed
+/// here. Not to be called while a value is being serialized.
+pub fn take_serialized_descriptors() -> usize {
+    OS_IPC_CHANNELS_FOR_SERIALIZATION.take().len() +
+        OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION.take().len()
 }
 
 /// Create a connected [IpcSender] and [IpcReceiver] that
@@ -361,6 +373,16 @@ where
             os_sender: OsIpcSender::connect(name)?,
             phantom: PhantomData,
         })
+    }
+
+    /// How much of what was sent into this channel the receiver has not taken: 0 when it has
+    /// read all of it, except for a message that went in fragments, of which only the first
+    /// is counted: 0 then says that the first was read, not the whole message. Linux only,
+    /// `Unsupported` elsewhere. The figure is the kernel's, for the memory that the unread
+    /// messages take, so it is no number of bytes of data: see
+    /// [`OsIpcSender::unread_bytes`].
+    pub fn unread_bytes(&self) -> io::Result<usize> {
+        self.os_sender.unread_bytes()
     }
 
     /// Send data across the channel to the receiver.
@@ -732,12 +754,15 @@ impl Serialize for IpcSharedMemory {
         S: Serializer,
     {
         if let Some(os_shared_memory) = &self.os_shared_memory {
+            // The message gets its own copy, which needs a descriptor: without one, the
+            // message is not sent, and `send` returns an error.
+            let region = os_shared_memory.try_clone().map_err(ser::Error::custom)?;
             let index = OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION.with(
                 |os_ipc_shared_memory_regions_for_serialization| {
                     let mut os_ipc_shared_memory_regions_for_serialization =
                         os_ipc_shared_memory_regions_for_serialization.borrow_mut();
                     let index = os_ipc_shared_memory_regions_for_serialization.len();
-                    os_ipc_shared_memory_regions_for_serialization.push(os_shared_memory.clone());
+                    os_ipc_shared_memory_regions_for_serialization.push(region);
                     index
                 },
             );
@@ -757,7 +782,39 @@ impl IpcSharedMemory {
         }
     }
 
-    /// Create shared memory initialized with the bytes provided.
+    /// As [`Clone::clone`], with an error where that panics: when no descriptor or mapping
+    /// can be made.
+    pub fn try_clone(&self) -> io::Result<IpcSharedMemory> {
+        Ok(IpcSharedMemory {
+            os_shared_memory: self
+                .os_shared_memory
+                .as_ref()
+                .map(OsIpcSharedMemory::try_clone)
+                .transpose()?,
+        })
+    }
+
+    /// As [`IpcSharedMemory::from_bytes`], with an error where that panics.
+    pub fn try_from_bytes(bytes: &[u8]) -> io::Result<IpcSharedMemory> {
+        if bytes.is_empty() {
+            return Ok(IpcSharedMemory::empty());
+        }
+        Ok(IpcSharedMemory {
+            os_shared_memory: Some(OsIpcSharedMemory::try_from_bytes(bytes)?),
+        })
+    }
+
+    /// As [`IpcSharedMemory::from_byte`], with an error where that panics.
+    pub fn try_from_byte(byte: u8, length: usize) -> io::Result<IpcSharedMemory> {
+        if length == 0 {
+            return Ok(IpcSharedMemory::empty());
+        }
+        Ok(IpcSharedMemory {
+            os_shared_memory: Some(OsIpcSharedMemory::try_from_byte(byte, length)?),
+        })
+    }
+
+    /// Create shared memory initialized with the bytes provided. Panics if it cannot be made.
     pub fn from_bytes(bytes: &[u8]) -> IpcSharedMemory {
         if bytes.is_empty() {
             IpcSharedMemory::empty()

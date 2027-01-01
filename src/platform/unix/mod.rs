@@ -8,8 +8,8 @@
 // except according to those terms.
 //
 // Changed in the fork Preckster/ipc-channel: see PRECK.md, topics `no-panic-without-descriptors`,
-// `untrusted-message`, `read-signal`, `receiver-refused`, `unfinished-message` and
-// `unreadable-cause`.
+// `untrusted-message`, `read-signal`, `receiver-refused`, `unfinished-message`,
+// `unreadable-cause` and `failed-connect`.
 
 use crate::ipc::IpcMessage;
 use crate::platform::limits::{MAX_MESSAGE_LEN, MAX_SHARED_LEN};
@@ -35,7 +35,7 @@ use std::hash::BuildHasherDefault;
 use std::io;
 use std::mem;
 use std::ops::{Deref, RangeFrom};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,6 +45,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::{Builder, TempDir};
 use thiserror::Error;
 
+#[cfg(all(test, target_os = "linux"))]
+mod end_tests;
 mod partial;
 #[cfg(all(test, target_os = "linux"))]
 mod partial_tests;
@@ -54,6 +56,8 @@ mod sealed;
 mod signal_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod turn_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod unread_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod untrusted_tests;
 
@@ -253,6 +257,29 @@ impl OsIpcSender {
         OsIpcSender {
             fd: Arc::new(SharedFileDescriptor(fd)),
         }
+    }
+
+    /// How much of what was written into this channel its receiver has not taken: the
+    /// kernel's figure (`SIOCOUTQ`), which counts the memory that the unread writes take and
+    /// so is larger than their bytes. 0 when nothing that is counted is unread, or nobody is
+    /// left to read it; looking at a message without taking it (`MSG_PEEK`) changes nothing.
+    /// The figure is for the socket, so it includes what other holders of a sending end of it
+    /// wrote. Of a message larger than one fragment only the first fragment is counted, so 0
+    /// does not say that the whole of such a message was read.
+    #[cfg(target_os = "linux")]
+    pub fn unread_bytes(&self) -> io::Result<usize> {
+        let mut bytes: c_int = 0;
+        // `SIOCOUTQ` has the number of `TIOCOUTQ`.
+        if unsafe { libc::ioctl(self.fd.0, libc::TIOCOUTQ, &mut bytes) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        usize::try_from(bytes).map_err(io::Error::other)
+    }
+
+    /// Only Linux tells a sender this.
+    #[cfg(not(target_os = "linux"))]
+    pub fn unread_bytes(&self) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// Maximum size of the kernel buffer used for transfers over this channel.
@@ -519,9 +546,13 @@ impl OsIpcSender {
         let name = CString::new(name).unwrap();
         unsafe {
             let fd = libc::socket(libc::AF_UNIX, SOCK_SEQPACKET | SOCK_FLAGS, 0);
+            if fd < 0 {
+                return Err(UnixError::last());
+            }
+            let fd = OwnedFd::from_raw_fd(fd);
             let (sockaddr, len) = new_sockaddr_un(name.as_ptr());
             if libc::connect(
-                fd,
+                fd.as_raw_fd(),
                 &sockaddr as *const _ as *const sockaddr,
                 len as socklen_t,
             ) < 0
@@ -529,7 +560,7 @@ impl OsIpcSender {
                 return Err(UnixError::last());
             }
 
-            Ok(OsIpcSender::from_fd(fd))
+            Ok(OsIpcSender::from_fd(fd.into_raw_fd()))
         }
     }
 }
@@ -780,6 +811,10 @@ impl OsIpcOneShotServer {
     pub fn new() -> Result<(OsIpcOneShotServer, String), UnixError> {
         unsafe {
             let fd = libc::socket(libc::AF_UNIX, SOCK_SEQPACKET | SOCK_FLAGS, 0);
+            if fd < 0 {
+                return Err(UnixError::last());
+            }
+            let fd = OwnedFd::from_raw_fd(fd);
             let temp_dir = Builder::new().tempdir()?;
             let socket_path = temp_dir.path().join("socket");
             let path_string = socket_path.to_str().unwrap();
@@ -787,7 +822,7 @@ impl OsIpcOneShotServer {
             let path_c_string = CString::new(path_string).unwrap();
             let (sockaddr, len) = new_sockaddr_un(path_c_string.as_ptr());
             if libc::bind(
-                fd,
+                fd.as_raw_fd(),
                 &sockaddr as *const _ as *const sockaddr,
                 len as socklen_t,
             ) != 0
@@ -795,13 +830,13 @@ impl OsIpcOneShotServer {
                 return Err(UnixError::last());
             }
 
-            if libc::listen(fd, 10) != 0 {
+            if libc::listen(fd.as_raw_fd(), 10) != 0 {
                 return Err(UnixError::last());
             }
 
             Ok((
                 OsIpcOneShotServer {
-                    fd,
+                    fd: fd.into_raw_fd(),
                     _temp_dir: temp_dir,
                 },
                 path_string.to_string(),
@@ -818,9 +853,9 @@ impl OsIpcOneShotServer {
             if client_fd < 0 {
                 return Err(UnixError::last());
             }
+            let receiver = OsIpcReceiver::from_fd(client_fd);
             make_socket_lingering(client_fd)?;
 
-            let receiver = OsIpcReceiver::from_fd(client_fd);
             let ipc_message = receiver.recv()?;
             Ok((receiver, ipc_message))
         }
@@ -882,7 +917,7 @@ struct BackingStore {
 }
 
 impl BackingStore {
-    pub fn new(length: usize) -> BackingStore {
+    pub fn new(length: usize) -> io::Result<BackingStore> {
         let count = SHM_COUNT.fetch_add(1, Ordering::Relaxed);
         let timestamp = UNIX_EPOCH.elapsed().unwrap();
         let name = CString::new(format!(
@@ -893,8 +928,7 @@ impl BackingStore {
             timestamp.subsec_nanos()
         ))
         .unwrap();
-        let fd = create_shmem(name, length);
-        Self::from_fd(fd)
+        create_shmem(name, length)
     }
 
     pub fn from_fd(fd: c_int) -> BackingStore {
@@ -906,8 +940,9 @@ impl BackingStore {
     }
 
     /// Map `length` bytes of a region that this process made or has mapped before.
-    pub unsafe fn map_file(&self, length: size_t) -> *mut u8 {
-        self.try_map_file(length).expect("mapping shared memory")
+    pub unsafe fn map_file(&self, length: size_t) -> io::Result<*mut u8> {
+        self.try_map_file(length)
+            .ok_or_else(io::Error::last_os_error)
     }
 
     pub unsafe fn try_map_file(&self, length: size_t) -> Option<*mut u8> {
@@ -975,12 +1010,9 @@ impl Drop for OsIpcSharedMemory {
 }
 
 impl Clone for OsIpcSharedMemory {
+    /// Panics where [`OsIpcSharedMemory::try_clone`] returns an error.
     fn clone(&self) -> OsIpcSharedMemory {
-        unsafe {
-            let store = BackingStore::from_fd(libc::dup(self.store.fd()));
-            let address = store.map_file(self.length);
-            OsIpcSharedMemory::from_raw_parts(address, self.length, store)
-        }
+        self.try_clone().expect("copying shared memory")
     }
 }
 
@@ -1050,25 +1082,56 @@ impl OsIpcSharedMemory {
         Ok(OsIpcSharedMemory::from_raw_parts(ptr, length, store))
     }
 
+    /// Panics where [`OsIpcSharedMemory::try_from_byte`] returns an error.
     pub fn from_byte(byte: u8, length: usize) -> OsIpcSharedMemory {
+        Self::try_from_byte(byte, length).expect("making shared memory")
+    }
+
+    /// Panics where [`OsIpcSharedMemory::try_from_bytes`] returns an error.
+    pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
+        Self::try_from_bytes(bytes).expect("making shared memory")
+    }
+
+    /// A second descriptor and mapping of the region; an error if either cannot be made.
+    pub fn try_clone(&self) -> io::Result<OsIpcSharedMemory> {
         unsafe {
-            let store = BackingStore::new(length);
-            let address = store.map_file(length);
-            if length != 0 {
-                ptr::write_bytes(address, byte, length);
+            let fd = libc::dup(self.store.fd());
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
             }
-            OsIpcSharedMemory::from_raw_parts(address, length, store)
+            let store = BackingStore::from_fd(fd);
+            let address = store.map_file(self.length)?;
+            Ok(OsIpcSharedMemory::from_raw_parts(
+                address,
+                self.length,
+                store,
+            ))
         }
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
+    pub fn try_from_byte(byte: u8, length: usize) -> io::Result<OsIpcSharedMemory> {
         unsafe {
-            let store = BackingStore::new(bytes.len());
-            let address = store.map_file(bytes.len());
+            let store = BackingStore::new(length)?;
+            let address = store.map_file(length)?;
+            if length != 0 {
+                ptr::write_bytes(address, byte, length);
+            }
+            Ok(OsIpcSharedMemory::from_raw_parts(address, length, store))
+        }
+    }
+
+    pub fn try_from_bytes(bytes: &[u8]) -> io::Result<OsIpcSharedMemory> {
+        unsafe {
+            let store = BackingStore::new(bytes.len())?;
+            let address = store.map_file(bytes.len())?;
             if !bytes.is_empty() {
                 ptr::copy_nonoverlapping(bytes.as_ptr(), address, bytes.len());
             }
-            OsIpcSharedMemory::from_raw_parts(address, bytes.len(), store)
+            Ok(OsIpcSharedMemory::from_raw_parts(
+                address,
+                bytes.len(),
+                store,
+            ))
         }
     }
 }
@@ -1326,17 +1389,23 @@ fn new_msghdr(iovec: &mut [iovec], cmsg_buffer: *mut cmsghdr, cmsg_space: MsgCon
     msghdr
 }
 
-fn create_shmem(name: CString, length: usize) -> c_int {
+fn create_shmem(name: CString, length: usize) -> io::Result<BackingStore> {
     unsafe {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let fd = sealed::create(&name);
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
-        assert!(fd >= 0);
-        assert_eq!(libc::ftruncate(fd, length as off_t), 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Closes the file again if it cannot be given its size.
+        let store = BackingStore::from_fd(fd);
+        if libc::ftruncate(fd, length as off_t) != 0 {
+            return Err(io::Error::last_os_error());
+        }
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        sealed::seal(fd).expect("sealing shared memory");
-        fd
+        sealed::seal(fd)?;
+        Ok(store)
     }
 }
 
@@ -1366,6 +1435,25 @@ impl UnixCmsg {
             cmsg_buffer,
             msghdr: new_msghdr(iovec, cmsg_buffer, cmsg_length as MsgControlLen),
         })
+    }
+
+    /// Close the descriptors in the control data of the last read, for a packet that is not
+    /// taken as a message: nobody else learns of them.
+    unsafe fn close_descriptors(&self) {
+        let mut control = CMSG_FIRSTHDR(&self.msghdr);
+        while !control.is_null() {
+            if (*control).cmsg_level == SOL_SOCKET
+                && ((*control).cmsg_type == libc::SCM_RIGHTS || (*control).cmsg_type == SCM_PIDFD)
+            {
+                let fds = CMSG_DATA(control) as *const c_int;
+                let count = ((*control).cmsg_len as usize - CMSG_LEN(0) as usize)
+                    / mem::size_of::<c_int>();
+                for index in 0..count {
+                    libc::close(fds.add(index).read_unaligned());
+                }
+            }
+            control = CMSG_NXTHDR(&self.msghdr, control);
+        }
     }
 
     unsafe fn recv(&mut self, fd: c_int, blocking_mode: BlockingMode) -> Result<usize, UnixError> {
@@ -1413,14 +1501,31 @@ impl UnixCmsg {
             },
         };
 
+        // Linux can report the end of a `SOCK_SEQPACKET` channel while messages wait in it:
+        // it finds the queue empty, and only then whether the sender is gone, which may have
+        // sent and closed in between. So an end counts when a second read finds nothing either:
+        // all that was sent is in the queue by then. That read never waits: an empty packet,
+        // which this library never sends, also reads as an end, and its sender may still be
+        // there. One with descriptors is taken as the end at once.
+        let room = self.msghdr.msg_controllen;
+        let mut ended = false;
         loop {
-            let result = recvmsg(fd, &mut self.msghdr, flags);
+            let now = if ended { libc::MSG_DONTWAIT } else { 0 };
+            let result = recvmsg(fd, &mut self.msghdr, flags | now);
 
             match result.cmp(&0) {
-                cmp::Ordering::Equal => return Err(UnixError::ChannelClosed),
+                cmp::Ordering::Equal if ended || self.msghdr.msg_controllen != 0 => {
+                    self.close_descriptors();
+                    return Err(UnixError::ChannelClosed);
+                },
+                cmp::Ordering::Equal => {
+                    ended = true;
+                    self.msghdr.msg_controllen = room;
+                },
                 cmp::Ordering::Less => match UnixError::last() {
                     // A signal came before any message did, and nothing was taken: read again.
                     UnixError::Errno(libc::EINTR) => {},
+                    UnixError::Errno(EAGAIN) if ended => return Err(UnixError::ChannelClosed),
                     error => return Err(error),
                 },
                 cmp::Ordering::Greater => return Ok(result as usize),

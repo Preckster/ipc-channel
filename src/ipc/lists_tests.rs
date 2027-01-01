@@ -151,3 +151,14 @@ fn a_send_after_the_lists_are_gone_panics_and_does_not_abort() {
     .unwrap();
     assert_eq!(result.recv(), Ok(true));
 }
+
+#[test]
+fn what_was_serialized_outside_a_send_is_counted_once() {
+    take_serialized_descriptors();
+    let (sender, _receiver) = channel::<u8>().unwrap();
+    let (_other_sender, receiver) = channel::<u8>().unwrap();
+    let region = IpcSharedMemory::from_bytes(b"region");
+    postcard::to_stdvec(&(sender, receiver, region)).unwrap();
+    assert_eq!(take_serialized_descriptors(), 3);
+    assert_eq!(take_serialized_descriptors(), 0);
+}

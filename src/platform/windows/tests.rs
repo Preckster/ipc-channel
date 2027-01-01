@@ -94,6 +94,13 @@ fn link_to_this_process() -> Client {
 }
 
 #[test]
+fn a_region_too_long_for_a_mapping_is_an_error() {
+    // Refused by its length alone: no memory of that size is asked for.
+    let error = OsIpcSharedMemory::try_from_byte(1, u32::MAX as usize).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn a_ticket_gives_the_handle_back_once() {
     let events = [new_event(), new_event(), new_event()];
     let numbers: Vec<u64> = events.iter().map(number_of).collect();
